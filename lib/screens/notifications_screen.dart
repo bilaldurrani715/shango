@@ -564,17 +564,18 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             final data = snapshot.data!.data()!;
             final fromCity = data['fromCity'] ?? 'City';
             final toCity = data['toCity'] ?? 'City';
-            final fare = data['fare'] ?? 0;
+            final fare = (data['fare'] as num?)?.toInt() ?? 0;
+            final bool fareConfirmed = data['fareConfirmed'] == true && fare > 0;
             final customerName = data['customerName'] ?? 'Passenger';
             final customerPhone = data['customerPhone'] ?? '';
             final pickupAddress = data['pickupAddress'] ?? 'Not specified';
             final dropAddress = data['dropAddress'] ?? 'Not specified';
             final pickupCoords = data['pickupCoordinates'] as Map<String, dynamic>?;
             final dropCoords = data['dropCoordinates'] as Map<String, dynamic>?;
-            final departureDate = data['departureDate'] ?? 'On-Demand';
-            final departureTime = data['departureTime'] ?? '';
+            final departureDate = data['scheduledDate'] ?? data['departureDate'] ?? 'On-Demand';
+            final departureTime = data['scheduledTime'] ?? data['departureTime'] ?? '';
             final vehicleType = data['vehicleType'] ?? 'Standard Car';
-            final status = (data['status'] as String?) ?? 'pending';
+            final status = (data['status'] as String?) ?? 'scheduled';
 
             final riderName = data['riderName'] as String?;
             final riderPhone = data['riderPhone'] as String?;
@@ -625,14 +626,21 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                         padding: const EdgeInsets.symmetric(
                             horizontal: 10, vertical: 6),
                         decoration: BoxDecoration(
-                          color: C.yellow.withValues(alpha: 0.2),
+                          color: (fareConfirmed || fare > 0)
+                              ? C.yellow.withValues(alpha: 0.2)
+                              : Colors.orange.shade50,
                           borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: C.yellow),
+                          border: Border.all(
+                            color: (fareConfirmed || fare > 0) ? C.yellow : Colors.orange.shade300,
+                          ),
                         ),
                         child: Text(
-                          'PKR $fare',
-                          style: const TextStyle(
-                              fontWeight: FontWeight.w900, fontSize: 14),
+                          fare > 0 ? 'PKR $fare' : 'SET FARE',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w900,
+                            fontSize: 13,
+                            color: fare > 0 ? C.black : Colors.orange.shade900,
+                          ),
                         ),
                       ),
                     ],
@@ -923,8 +931,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                               : Icons.person_add_alt_1),
                           label: Text(
                             isDriverAssigned
-                                ? 'Re-assign Driver'
-                                : 'Assign Approved Driver Now',
+                                ? 'Update Final Fare / Re-assign Driver'
+                                : 'Set Final Amount & Assign Driver',
                             style: const TextStyle(fontWeight: FontWeight.bold),
                           ),
                           onPressed: () {

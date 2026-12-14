@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart';
 import '../services/auth_service.dart';
+import '../services/location_service.dart';
 import '../services/notification_service.dart';
 import '../services/ride_service.dart';
 import '../theme.dart';
@@ -29,6 +31,25 @@ class _HomeShellState extends State<HomeShell> {
   StreamSubscription<User?>? _authSub;
   StreamSubscription<Map<String, dynamic>?>? _userDocSub;
   bool _isAdmin = false;
+  DateTime? _lastBgLocSync;
+
+  Future<void> _syncDriverLocationOnLaunch(String uid) async {
+    final now = DateTime.now();
+    if (_lastBgLocSync != null && now.difference(_lastBgLocSync!).inMinutes < 2) {
+      return;
+    }
+    _lastBgLocSync = now;
+    try {
+      final pos = await LocationService.getCurrentPosition();
+      if (pos != null) {
+        await RideService().updateDriverLastLocation(
+          uid: uid,
+          location: LatLng(pos.latitude, pos.longitude),
+          resolveAddress: true,
+        );
+      }
+    } catch (_) {}
+  }
 
   @override
   void initState() {
@@ -55,6 +76,9 @@ class _HomeShellState extends State<HomeShell> {
             _isAdmin = isAdmin;
           });
           _notificationService.startLiveNotificationListener(initialUser.uid, isAdmin: isAdmin);
+          if (role == 'rider') {
+            _syncDriverLocationOnLaunch(initialUser.uid);
+          }
         }
       });
     }
@@ -73,6 +97,9 @@ class _HomeShellState extends State<HomeShell> {
               _isAdmin = isAdmin;
             });
             _notificationService.startLiveNotificationListener(user.uid, isAdmin: isAdmin);
+            if (role == 'rider') {
+              _syncDriverLocationOnLaunch(user.uid);
+            }
           }
         });
       } else {

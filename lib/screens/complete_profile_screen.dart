@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/notification_service.dart';
 import '../theme.dart';
@@ -63,7 +64,7 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
           _isRider = (data['role'] == 'rider');
         }
         if (data['vehicleType'] != null) {
-          _vehicleType = data['vehicleType'];
+          _vehicleType = VehicleCatalog.normalizeKey(data['vehicleType'].toString());
         }
         if (data['vehicleModel'] != null) {
           _vehicleModelController.text = data['vehicleModel'];
@@ -347,16 +348,31 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
                   ),
                   const SizedBox(height: 10),
                   DropdownButtonFormField<String>(
-                    initialValue: _vehicleType,
+                    initialValue: VehicleCatalog.normalizeKey(_vehicleType),
                     decoration: const InputDecoration(
                       labelText: 'Vehicle Type',
-                      prefixIcon: Icon(Icons.two_wheeler),
+                      prefixIcon: Icon(Icons.commute),
                     ),
-                    items: const [
-                      DropdownMenuItem(value: 'Bike', child: Text('Motorbike / Scooter')),
-                      DropdownMenuItem(value: 'Auto', child: Text('Rickshaw / Auto')),
-                      DropdownMenuItem(value: 'Car', child: Text('Car / Taxi')),
-                    ],
+                    items: VehicleCatalog.driverVehicleOptions
+                        .map(
+                          (v) => DropdownMenuItem(
+                            value: v.key,
+                            child: Row(
+                              children: [
+                                Image.asset(
+                                  v.imageAsset,
+                                  width: 26,
+                                  height: 26,
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, size: 20),
+                                ),
+                                const SizedBox(width: 10),
+                                Text(v.displayName),
+                              ],
+                            ),
+                          ),
+                        )
+                        .toList(),
                     onChanged: (v) => setState(() => _vehicleType = v ?? 'Bike'),
                   ),
                   const SizedBox(height: 14),

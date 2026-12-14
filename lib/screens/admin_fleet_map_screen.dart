@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:ui' as ui;
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart' as gmaps;
+import 'package:latlong2/latlong.dart' as ll hide Path;
 import 'package:url_launcher/url_launcher.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/notification_service.dart';
 import '../services/ride_service.dart';
 import '../theme.dart';
@@ -12,7 +15,8 @@ import 'rider_dashboard_screen.dart';
 import 'shell.dart';
 
 class AdminFleetMapScreen extends StatefulWidget {
-  const AdminFleetMapScreen({super.key});
+  final String? focusDriverUid;
+  const AdminFleetMapScreen({super.key, this.focusDriverUid});
 
   @override
   State<AdminFleetMapScreen> createState() => _AdminFleetMapScreenState();
@@ -24,9 +28,10 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
 
   gmaps.GoogleMapController? _mapController;
   gmaps.MapType _mapType = gmaps.MapType.normal;
+  bool _didInitialFocus = false;
 
   // Filter & Search
-  String _vehicleFilter = 'all'; // all, bike, car, auto, on_trip
+  String _vehicleFilter = 'all'; // all, online, offline, on_trip, or VehicleCatalog key
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
 
@@ -37,12 +42,15 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
   gmaps.BitmapDescriptor? _bikeMarker;
   gmaps.BitmapDescriptor? _carMarker;
   gmaps.BitmapDescriptor? _autoMarker;
+  gmaps.BitmapDescriptor? _heavyMarker;
   gmaps.BitmapDescriptor? _busyMarker;
+  gmaps.BitmapDescriptor? _offlineMarker;
 
   @override
   void initState() {
     super.initState();
     _loadCustomMarkers();
+    _notificationService.startLiveNotificationListener('admin', isAdmin: true);
   }
 
   @override
@@ -80,6 +88,20 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
         iconColor: Colors.white,
         borderColor: const Color(0xFFFCA5A5),
         size: 46,
+      );
+      _heavyMarker = await _createCustomPinBitmap(
+        icon: Icons.local_shipping,
+        pinColor: const Color(0xFF7C2D12),
+        iconColor: const Color(0xFFFFCC00),
+        borderColor: const Color(0xFFFED7AA),
+        size: 44,
+      );
+      _offlineMarker = await _createCustomPinBitmap(
+        icon: Icons.location_history,
+        pinColor: const Color(0xFF475569),
+        iconColor: Colors.white,
+        borderColor: const Color(0xFFCBD5E1),
+        size: 40,
       );
       if (mounted) setState(() {});
     } catch (e) {
@@ -159,18 +181,19 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
   }
 
   bool _matchesVehicle(String? vehicleType, String filterKey) {
-    if (filterKey == 'all' || filterKey == 'on_trip') return true;
-    final v = (vehicleType ?? 'Bike').trim().toLowerCase();
-    if (filterKey == 'bike') {
-      return v.contains('bike') || v.contains('motor') || v.contains('scooter') || v.isEmpty;
+    if (filterKey == 'all' || filterKey == 'online' || filterKey == 'offline' || filterKey == 'on_trip') {
+      return true;
     }
-    if (filterKey == 'car') {
-      return v.contains('car') || v.contains('taxi') || v.contains('sedan') || v.contains('cab');
-    }
-    if (filterKey == 'auto') {
-      return v.contains('auto') || v.contains('rickshaw');
-    }
-    return true;
+    return VehicleCatalog.normalizeKey(vehicleType) == filterKey;
+  }
+
+  String _formatAgo(dynamic ts) {
+    if (ts is! Timestamp) return 'Location time unknown';
+    final diff = DateTime.now().difference(ts.toDate());
+    if (diff.inSeconds < 60) return 'Just now';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+    if (diff.inHours < 24) return '${diff.inHours}h ago';
+    return '${diff.inDays}d ago';
   }
 
   IconData _getVehicleIcon(String? vehicleType) {
@@ -292,11 +315,6 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                         final allRides = ridesSnap.data ?? [];
                         final allIntercity = intercitySnap.data ?? [];
 
-                        // Map uid -> driver user document
-                        final Map<String, Map<String, dynamic>> driverProfiles = {
-                          for (final d in allDrivers) (d['uid'] ?? ''): d,
-                        };
-
                         // Map uid -> Active ride info (if on a ride)
                         final Map<String, Map<String, dynamic>> activeRidesByDriver = {};
                         for (final r in allRides) {
@@ -328,14 +346,25 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                           }
                         }
 
-                        // Combine into enriched driver list
-                        final List<Map<String, dynamic>> enrichedOnlineDrivers = [];
-                        for (final info in onlineRiders) {
-                          final profile = driverProfiles[info.uid] ?? {};
-                          final bool isSuspended = profile['isSuspended'] == true;
-                          if (isSuspended) continue; // Hide suspended drivers from radar
+                        // Combine ALL drivers (online + offline last known GPS) into enriched driver list
+                        final Map<String, OnlineRiderInfo> onlineByUid = {
+                          for (final info in onlineRiders) info.uid: info,
+                        };
 
-                          final activeTrip = activeRidesByDriver[info.uid];
+                        final List<Map<String, dynamic>> enrichedAllDrivers = [];
+                        for (final profile in allDrivers) {
+                          final uid = (profile['uid'] ?? '').toString();
+                          if (uid.isEmpty) continue;
+                          final bool isSuspended = profile['isSuspended'] == true;
+                          if (isSuspended) continue;
+
+                          final onlineInfo = onlineByUid[uid];
+                          final bool isOnline = onlineInfo != null;
+                          final double? lat = onlineInfo?.location.latitude ?? (profile['lastLat'] as num?)?.toDouble();
+                          final double? lng = onlineInfo?.location.longitude ?? (profile['lastLng'] as num?)?.toDouble();
+                          final bool hasLocation = lat != null && lng != null && (lat != 0.0 || lng != 0.0);
+
+                          final activeTrip = activeRidesByDriver[uid];
                           final bool isOnTrip = activeTrip != null;
 
                           final rawName = profile['name'] ?? 'Driver';
@@ -343,38 +372,78 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                               ? rawName.toString().trim()
                               : 'Driver (${profile['phone'] ?? 'No Phone'})';
 
-                          enrichedOnlineDrivers.add({
-                            'uid': info.uid,
+                          final vType = VehicleCatalog.normalizeKey(
+                            (profile['vehicleType'] ?? onlineInfo?.vehicleType ?? 'Bike').toString(),
+                          );
+                          final cityLabel = (profile['lastCity'] as String?)?.isNotEmpty == true
+                              ? profile['lastCity'] as String
+                              : (hasLocation ? RideService.inferNearestCityName(ll.LatLng(lat, lng)) : 'No GPS yet');
+                          final addressLabel = (profile['lastAddress'] as String?) ?? '';
+                          final locUpdatedAt = profile['lastLocationUpdatedAt'];
+
+                          enrichedAllDrivers.add({
+                            'uid': uid,
                             'name': dName,
                             'phone': profile['phone'] ?? 'No Phone',
                             'email': profile['email'] ?? '',
-                            'vehicleType': profile['vehicleType'] ?? info.vehicleType,
-                            'vehicleModel': profile['vehicleModel'] ?? info.vehicleModel,
+                            'vehicleType': vType,
+                            'vehicleModel': profile['vehicleModel'] ?? onlineInfo?.vehicleModel ?? 'Vehicle',
                             'plateNumber': profile['plateNumber'] ?? '',
                             'rating': (profile['rating'] as num?)?.toDouble() ?? 5.0,
                             'totalRatings': (profile['totalRatings'] as num?)?.toInt() ?? 1,
-                            'lat': info.location.latitude,
-                            'lng': info.location.longitude,
+                            'lat': lat,
+                            'lng': lng,
+                            'hasLocation': hasLocation,
+                            'isOnline': isOnline,
+                            'lastCity': cityLabel,
+                            'lastAddress': addressLabel,
+                            'lastLocationUpdatedAt': locUpdatedAt,
                             'isOnTrip': isOnTrip,
                             'activeTrip': activeTrip,
                             'rawProfile': profile,
                           });
                         }
 
-                        // Counts for filters
-                        final int totalOnline = enrichedOnlineDrivers.length;
-                        final int bikeCount = enrichedOnlineDrivers.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'bike')).length;
-                        final int carCount = enrichedOnlineDrivers.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'car')).length;
-                        final int autoCount = enrichedOnlineDrivers.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'auto')).length;
-                        final int onTripCount = enrichedOnlineDrivers.where((d) => d['isOnTrip'] == true).length;
-
-                        // Filter drivers by category
-                        final filteredDrivers = enrichedOnlineDrivers.where((d) {
-                          if (_vehicleFilter == 'on_trip') {
-                            if (d['isOnTrip'] != true) return false;
-                          } else if (!_matchesVehicle(d['vehicleType'] as String?, _vehicleFilter)) {
-                            return false;
+                        // Sort: Online Ready first -> On Trip -> Offline with GPS -> No GPS
+                        enrichedAllDrivers.sort((a, b) {
+                          int score(Map<String, dynamic> d) {
+                            if (d['isOnline'] == true && d['isOnTrip'] != true) return 0;
+                            if (d['isOnTrip'] == true) return 1;
+                            if (d['hasLocation'] == true) return 2;
+                            return 3;
                           }
+                          return score(a).compareTo(score(b));
+                        });
+
+                        // Auto-focus target driver if requested from Admin Console
+                        if (!_didInitialFocus && widget.focusDriverUid != null) {
+                          final match = enrichedAllDrivers.where((d) => d['uid'] == widget.focusDriverUid);
+                          if (match.isNotEmpty) {
+                            _didInitialFocus = true;
+                            final target = match.first;
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (mounted) {
+                                setState(() => _selectedDriverData = target);
+                                if (target['hasLocation'] == true) {
+                                  _focusOnDriver(target['lat'] as double, target['lng'] as double);
+                                }
+                              }
+                            });
+                          }
+                        }
+
+                        // Counts for filters
+                        final int totalDrivers = enrichedAllDrivers.length;
+                        final int totalOnline = enrichedAllDrivers.where((d) => d['isOnline'] == true).length;
+                        final int totalOfflineWithLoc = enrichedAllDrivers.where((d) => d['isOnline'] != true).length;
+                        final int onTripCount = enrichedAllDrivers.where((d) => d['isOnTrip'] == true).length;
+
+                        // Filter drivers by status/category & search
+                        final filteredDrivers = enrichedAllDrivers.where((d) {
+                          if (_vehicleFilter == 'online' && d['isOnline'] != true) return false;
+                          if (_vehicleFilter == 'offline' && d['isOnline'] == true) return false;
+                          if (_vehicleFilter == 'on_trip' && d['isOnTrip'] != true) return false;
+                          if (!_matchesVehicle(d['vehicleType'] as String?, _vehicleFilter)) return false;
 
                           if (_searchQuery.isNotEmpty) {
                             final q = _searchQuery.toLowerCase();
@@ -382,28 +451,35 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                             final phone = (d['phone'] ?? '').toString().toLowerCase();
                             final model = (d['vehicleModel'] ?? '').toString().toLowerCase();
                             final plate = (d['plateNumber'] ?? '').toString().toLowerCase();
-                            return name.contains(q) || phone.contains(q) || model.contains(q) || plate.contains(q);
+                            final city = (d['lastCity'] ?? '').toString().toLowerCase();
+                            return name.contains(q) || phone.contains(q) || model.contains(q) || plate.contains(q) || city.contains(q);
                           }
 
                           return true;
                         }).toList();
 
-                        // Build Map Markers
+                        // Build Map Markers for ALL drivers with a known GPS location
                         final Set<gmaps.Marker> markers = {};
                         for (final d in filteredDrivers) {
+                          if (d['hasLocation'] != true) continue;
                           final double lat = d['lat'] as double;
                           final double lng = d['lng'] as double;
                           final String uid = d['uid'] as String;
-                          final String vType = (d['vehicleType'] as String? ?? 'Bike').toLowerCase();
+                          final String vType = (d['vehicleType'] as String? ?? 'Bike');
+                          final bool isOnline = d['isOnline'] == true;
                           final bool isOnTrip = d['isOnTrip'] == true;
 
                           gmaps.BitmapDescriptor iconToUse = _bikeMarker ?? gmaps.BitmapDescriptor.defaultMarker;
                           if (isOnTrip && _busyMarker != null) {
                             iconToUse = _busyMarker!;
-                          } else if (vType.contains('car') || vType.contains('taxi') || vType.contains('sedan')) {
+                          } else if (!isOnline && _offlineMarker != null) {
+                            iconToUse = _offlineMarker!;
+                          } else if (vType == 'Car') {
                             iconToUse = _carMarker ?? iconToUse;
-                          } else if (vType.contains('auto') || vType.contains('rickshaw')) {
+                          } else if (vType == 'Auto' || vType == 'Para Rickshaw') {
                             iconToUse = _autoMarker ?? iconToUse;
+                          } else if (vType == 'Truck' || vType == 'Bus' || vType == 'Wagon' || vType == 'Ambulance') {
+                            iconToUse = _heavyMarker ?? _carMarker ?? iconToUse;
                           }
 
                           markers.add(
@@ -411,12 +487,14 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                               markerId: gmaps.MarkerId(uid),
                               position: gmaps.LatLng(lat, lng),
                               icon: iconToUse,
-                              zIndexInt: isOnTrip ? 3 : 2,
+                              zIndexInt: isOnTrip ? 4 : (isOnline ? 3 : 1),
                               infoWindow: gmaps.InfoWindow(
-                                title: d['name'] as String?,
+                                title: '${d['name']} (${d['lastCity']})',
                                 snippet: isOnTrip
-                                    ? '🔴 ON TRIP • ${d["vehicleType"]}'
-                                    : '🟢 ONLINE • ${d["vehicleType"]}: ${d["vehicleModel"]}',
+                                    ? '🔴 ON TRIP • ${VehicleCatalog.displayNameFor(vType)}'
+                                    : (isOnline
+                                        ? '🟢 ONLINE • ${VehicleCatalog.displayNameFor(vType)} (${d["vehicleModel"]})'
+                                        : '⚫ OFFLINE • Last in ${d["lastCity"]} (${_formatAgo(d["lastLocationUpdatedAt"])})'),
                               ),
                               onTap: () {
                                 setState(() {
@@ -444,8 +522,9 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                               markers: markers,
                               onMapCreated: (ctrl) {
                                 _mapController = ctrl;
-                                if (filteredDrivers.isNotEmpty) {
-                                  _focusOnDriver(filteredDrivers.first['lat'] as double, filteredDrivers.first['lng'] as double);
+                                final withLoc = filteredDrivers.where((d) => d['hasLocation'] == true).toList();
+                                if (withLoc.isNotEmpty) {
+                                  _focusOnDriver(withLoc.first['lat'] as double, withLoc.first['lng'] as double);
                                 }
                               },
                               onTap: (_) {
@@ -514,8 +593,8 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                                               ),
                                               const SizedBox(height: 1),
                                               Text(
-                                                '$totalOnline Online Drivers • $onTripCount in Progress',
-                                                style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600, fontWeight: FontWeight.w600),
+                                                '$totalOnline Online • $totalOfflineWithLoc Offline • $onTripCount On Trip',
+                                                style: TextStyle(fontSize: 11, color: Colors.grey.shade600, fontWeight: FontWeight.w600),
                                                 overflow: TextOverflow.ellipsis,
                                               ),
                                             ],
@@ -582,15 +661,21 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                                     scrollDirection: Axis.horizontal,
                                     child: Row(
                                       children: [
-                                        _buildFilterChip('All Drivers ($totalOnline)', 'all', Icons.commute),
+                                        _buildFilterChip('All ($totalDrivers)', 'all', Icons.commute),
                                         const SizedBox(width: 6),
-                                        _buildFilterChip('Bikes ($bikeCount)', 'bike', Icons.two_wheeler),
+                                        _buildFilterChip('Online ($totalOnline)', 'online', Icons.wifi_tethering, activeColor: const Color(0xFF166534)),
                                         const SizedBox(width: 6),
-                                        _buildFilterChip('Cars ($carCount)', 'car', Icons.directions_car),
-                                        const SizedBox(width: 6),
-                                        _buildFilterChip('Auto ($autoCount)', 'auto', Icons.electric_rickshaw),
+                                        _buildFilterChip('Offline ($totalOfflineWithLoc)', 'offline', Icons.location_off_outlined, activeColor: Colors.blueGrey.shade700),
                                         const SizedBox(width: 6),
                                         _buildFilterChip('On Trip ($onTripCount)', 'on_trip', Icons.alt_route, activeColor: Colors.red.shade700),
+                                        for (final v in VehicleCatalog.allVehicles) ...[
+                                          const SizedBox(width: 6),
+                                          _buildFilterChip(
+                                            '${v.shortName} (${enrichedAllDrivers.where((d) => d['vehicleType'] == v.key).length})',
+                                            v.key,
+                                            v.fallbackIcon,
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),
@@ -625,8 +710,9 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                                     foregroundColor: Colors.black87,
                                     tooltip: 'Re-center Radar',
                                     onPressed: () {
-                                      if (filteredDrivers.isNotEmpty) {
-                                        _focusOnDriver(filteredDrivers.first['lat'] as double, filteredDrivers.first['lng'] as double);
+                                      final withLoc = filteredDrivers.where((d) => d['hasLocation'] == true).toList();
+                                      if (withLoc.isNotEmpty) {
+                                        _focusOnDriver(withLoc.first['lat'] as double, withLoc.first['lng'] as double);
                                       } else {
                                         _mapController?.animateCamera(
                                           gmaps.CameraUpdate.newLatLngZoom(const gmaps.LatLng(32.9861, 70.6042), 13.0),
@@ -722,8 +808,13 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
     final plate = d['plateNumber'] as String? ?? '';
     final rating = (d['rating'] as num?)?.toDouble() ?? 5.0;
     final totalRatings = (d['totalRatings'] as num?)?.toInt() ?? 1;
+    final bool isOnline = d['isOnline'] == true;
     final bool isOnTrip = d['isOnTrip'] == true;
+    final bool hasLocation = d['hasLocation'] == true;
     final activeTrip = d['activeTrip'] as Map<String, dynamic>?;
+    final String cityLabel = (d['lastCity'] as String?) ?? 'Unknown';
+    final String addrLabel = (d['lastAddress'] as String?) ?? '';
+    final String ago = _formatAgo(d['lastLocationUpdatedAt']);
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -731,7 +822,7 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
         color: Colors.white,
         borderRadius: BorderRadius.circular(20),
         border: Border.all(
-          color: isOnTrip ? Colors.red.shade300 : const Color(0xFFF59E0B),
+          color: isOnTrip ? Colors.red.shade300 : (isOnline ? const Color(0xFFF59E0B) : Colors.blueGrey.shade300),
           width: 1.5,
         ),
         boxShadow: [
@@ -749,10 +840,20 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
           // Header Row
           Row(
             children: [
-              CircleAvatar(
-                radius: 24,
-                backgroundColor: C.black,
-                child: Icon(_getVehicleIcon(vType), color: const Color(0xFFFFCC00), size: 24),
+              Container(
+                width: 48,
+                height: 48,
+                padding: const EdgeInsets.all(5),
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade100,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.grey.shade300),
+                ),
+                child: Image.asset(
+                  VehicleCatalog.imageAssetFor(vType),
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => Icon(_getVehicleIcon(vType), color: C.black, size: 24),
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -772,13 +873,17 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                           decoration: BoxDecoration(
-                            color: isOnTrip ? Colors.red.shade100 : const Color(0xFFDCFCE7),
+                            color: isOnTrip
+                                ? Colors.red.shade100
+                                : (isOnline ? const Color(0xFFDCFCE7) : Colors.blueGrey.shade100),
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: Text(
-                            isOnTrip ? '🔴 ON TRIP' : '🟢 READY',
+                            isOnTrip ? '🔴 ON TRIP' : (isOnline ? '🟢 ONLINE' : '⚫ OFFLINE'),
                             style: TextStyle(
-                              color: isOnTrip ? Colors.red.shade900 : const Color(0xFF166534),
+                              color: isOnTrip
+                                  ? Colors.red.shade900
+                                  : (isOnline ? const Color(0xFF166534) : Colors.blueGrey.shade800),
                               fontSize: 9.5,
                               fontWeight: FontWeight.w900,
                             ),
@@ -788,9 +893,26 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '$phone • $vModel${plate.isNotEmpty ? " ($plate)" : ""} • ★ ${rating.toStringAsFixed(1)} ($totalRatings)',
-                      style: TextStyle(fontSize: 12, color: Colors.grey.shade700, fontWeight: FontWeight.w500),
+                      '${VehicleCatalog.displayNameFor(vType)} ($vModel${plate.isNotEmpty ? " • $plate" : ""}) • ★ ${rating.toStringAsFixed(1)} ($totalRatings)',
+                      style: TextStyle(fontSize: 11.5, color: Colors.grey.shade700, fontWeight: FontWeight.w500),
                       overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        const Icon(Icons.location_on, size: 13, color: Colors.blue),
+                        const SizedBox(width: 3),
+                        Expanded(
+                          child: Text(
+                            hasLocation
+                                ? '$cityLabel${addrLabel.isNotEmpty && !addrLabel.contains(cityLabel) ? " ($addrLabel)" : ""} • $ago'
+                                : 'No GPS captured yet (Driver needs to open app)',
+                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFF1E40AF)),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -851,7 +973,13 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                   icon: const Icon(Icons.my_location, size: 16, color: Color(0xFFFFCC00)),
                   label: const Text('Locate', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                   onPressed: () {
-                    _focusOnDriver(d['lat'] as double, d['lng'] as double);
+                    if (hasLocation) {
+                      _focusOnDriver(d['lat'] as double, d['lng'] as double);
+                    } else {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('Driver GPS has not been recorded yet.')),
+                      );
+                    }
                   },
                 ),
               ),
@@ -1090,7 +1218,11 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                             final phone = d['phone'] as String? ?? '';
                             final vType = d['vehicleType'] as String? ?? 'Bike';
                             final vModel = d['vehicleModel'] as String? ?? '';
+                            final bool isOnline = d['isOnline'] == true;
                             final bool isOnTrip = d['isOnTrip'] == true;
+                            final bool hasLoc = d['hasLocation'] == true;
+                            final String city = (d['lastCity'] as String?) ?? 'Unknown';
+                            final String ago = _formatAgo(d['lastLocationUpdatedAt']);
 
                             return Container(
                               padding: const EdgeInsets.all(12),
@@ -1108,10 +1240,19 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                               ),
                               child: Row(
                                 children: [
-                                  CircleAvatar(
-                                    radius: 20,
-                                    backgroundColor: C.black,
-                                    child: Icon(_getVehicleIcon(vType), color: const Color(0xFFFFCC00), size: 20),
+                                  Container(
+                                    width: 40,
+                                    height: 40,
+                                    padding: const EdgeInsets.all(4),
+                                    decoration: BoxDecoration(
+                                      color: Colors.grey.shade100,
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Image.asset(
+                                      VehicleCatalog.imageAssetFor(vType),
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, __, ___) => Icon(_getVehicleIcon(vType), color: C.black, size: 20),
+                                    ),
                                   ),
                                   const SizedBox(width: 10),
                                   Expanded(
@@ -1131,13 +1272,17 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                                             Container(
                                               padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                                               decoration: BoxDecoration(
-                                                color: isOnTrip ? Colors.red.shade100 : const Color(0xFFDCFCE7),
+                                                color: isOnTrip
+                                                    ? Colors.red.shade100
+                                                    : (isOnline ? const Color(0xFFDCFCE7) : Colors.blueGrey.shade100),
                                                 borderRadius: BorderRadius.circular(4),
                                               ),
                                               child: Text(
-                                                isOnTrip ? 'ON TRIP' : 'ONLINE',
+                                                isOnTrip ? 'ON TRIP' : (isOnline ? 'ONLINE' : 'OFFLINE'),
                                                 style: TextStyle(
-                                                  color: isOnTrip ? Colors.red.shade900 : const Color(0xFF166534),
+                                                  color: isOnTrip
+                                                      ? Colors.red.shade900
+                                                      : (isOnline ? const Color(0xFF166534) : Colors.blueGrey.shade800),
                                                   fontSize: 8.5,
                                                   fontWeight: FontWeight.bold,
                                                 ),
@@ -1147,28 +1292,38 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                                         ),
                                         const SizedBox(height: 2),
                                         Text(
-                                          '$phone • $vType: $vModel',
+                                          '$phone • ${VehicleCatalog.displayNameFor(vType)}: $vModel',
                                           style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+                                        ),
+                                        Text(
+                                          hasLoc ? '📍 $city ($ago)' : '📍 No GPS recorded yet',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: hasLoc ? const Color(0xFF1E40AF) : Colors.grey.shade500,
+                                          ),
                                         ),
                                       ],
                                     ),
                                   ),
                                   ElevatedButton(
                                     style: ElevatedButton.styleFrom(
-                                      backgroundColor: C.yellow,
+                                      backgroundColor: hasLoc ? C.yellow : Colors.grey.shade200,
                                       foregroundColor: C.black,
                                       elevation: 0,
                                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                                       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                                     ),
-                                    onPressed: () {
-                                      Navigator.pop(modalCtx);
-                                      setState(() {
-                                        _selectedDriverData = d;
-                                      });
-                                      _focusOnDriver(d['lat'] as double, d['lng'] as double);
-                                    },
-                                    child: const Text('Locate', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
+                                    onPressed: hasLoc
+                                        ? () {
+                                            Navigator.pop(modalCtx);
+                                            setState(() {
+                                              _selectedDriverData = d;
+                                            });
+                                            _focusOnDriver(d['lat'] as double, d['lng'] as double);
+                                          }
+                                        : null,
+                                    child: Text(hasLoc ? 'Locate' : 'No GPS', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
                                   ),
                                 ],
                               ),

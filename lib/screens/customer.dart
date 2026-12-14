@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/connectivity_service.dart';
 import '../services/location_service.dart';
@@ -31,27 +32,24 @@ class _CustomerHomeState extends State<CustomerHome> {
   bool _loadingLocation = true;
   RouteDetails? _routeDetails;
   bool _calculatingRoute = false;
-  List<LatLng> _onlineRiders = [];
-  StreamSubscription<List<LatLng>>? _onlineRidersSub;
-  double _baseFare = 150.0;
-  double _perKmRate = 40.0;
+  List<OnlineRiderInfo> _onlineRiderDetails = [];
+  StreamSubscription<List<OnlineRiderInfo>>? _onlineRidersSub;
+  Map<String, dynamic>? _pricingDoc;
   StreamSubscription<Map<String, dynamic>>? _localPricingSub;
+  String _selectedVehicleKey = 'Bike';
 
   @override
   void initState() {
     super.initState();
     _fetchCurrentLocation();
-    _onlineRidersSub = _rideService.streamOnlineRiders().listen((riders) {
+    _onlineRidersSub = _rideService.streamOnlineRiderDetails().listen((riders) {
       if (mounted) {
-        setState(() => _onlineRiders = riders);
+        setState(() => _onlineRiderDetails = riders);
       }
     });
     _localPricingSub = _rideService.streamLocalPricing().listen((pricing) {
       if (mounted) {
-        setState(() {
-          _baseFare = (pricing['baseFare'] as num?)?.toDouble() ?? 150.0;
-          _perKmRate = (pricing['perKmRate'] as num?)?.toDouble() ?? 40.0;
-        });
+        setState(() => _pricingDoc = pricing);
       }
     });
   }
@@ -61,6 +59,163 @@ class _CustomerHomeState extends State<CustomerHome> {
     _onlineRidersSub?.cancel();
     _localPricingSub?.cancel();
     super.dispose();
+  }
+
+  void _openCityToCityForCar(VehicleOptionInfo v) {
+    final hasResolvedPickup = pickup != 'Locating GPS...' &&
+        pickup != 'Detecting city & street...' &&
+        pickup.trim().isNotEmpty;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => IntercityBookingScreen(
+          initialVehicleKey: v.intercityVehicleKey ?? 'AC Sedan Car',
+          initialPickupAddress: hasResolvedPickup ? pickup : null,
+          initialDropAddress: drop,
+          initialPickupCoordinates: hasResolvedPickup ? pickupLocation : null,
+          initialDropCoordinates: dropLocation,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVehicleSelectorStrip(double distKm) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text(
+                'Choose Vehicle',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: C.black),
+              ),
+              Text(
+                VehicleCatalog.displayNameFor(_selectedVehicleKey),
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.grey.shade700),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(
+          height: 98,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: VehicleCatalog.allVehicles.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final v = VehicleCatalog.allVehicles[index];
+              final isSelected = !v.opensIntercity && v.key == _selectedVehicleKey;
+              final matchingCount = _onlineRiderDetails
+                  .where((r) => VehicleCatalog.matches(r.vehicleType, v.key))
+                  .length;
+              final priceLabel = v.opensIntercity
+                  ? 'City to City'
+                  : (dropLocation != null
+                      ? 'PKR ${VehicleCatalog.calculateLocalFare(v.key, distKm, _pricingDoc)}'
+                      : 'From PKR ${VehicleCatalog.getBaseFare(v.key, _pricingDoc).round()}');
+
+              return GestureDetector(
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  if (v.opensIntercity) {
+                    _openCityToCityForCar(v);
+                  } else {
+                    setState(() => _selectedVehicleKey = v.key);
+                  }
+                },
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  width: 96,
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: isSelected
+                        ? C.yellow.withValues(alpha: 0.25)
+                        : (v.opensIntercity ? const Color(0xFFFFFBEB) : const Color(0xFFF9FAFB)),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: isSelected
+                          ? C.black
+                          : (v.opensIntercity ? Colors.amber.shade400 : Colors.grey.shade300),
+                      width: isSelected ? 2 : 1,
+                    ),
+                  ),
+                  child: Stack(
+                    children: [
+                      if (!v.opensIntercity && matchingCount > 0)
+                        Positioned(
+                          top: 0,
+                          right: 0,
+                          child: Container(
+                            width: 8,
+                            height: 8,
+                            decoration: const BoxDecoration(
+                              color: Color(0xFF10B981),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                      if (v.opensIntercity)
+                        Positioned(
+                          top: 0,
+                          right: 0,
+                          child: Icon(Icons.open_in_new, size: 12, color: Colors.amber.shade900),
+                        ),
+                      Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          SizedBox(
+                            height: 42,
+                            width: 68,
+                            child: Image.asset(
+                              v.imageAsset,
+                              fit: BoxFit.contain,
+                              errorBuilder: (_, __, ___) => Icon(
+                                v.fallbackIcon,
+                                size: 30,
+                                color: C.black,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            v.shortName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: isSelected ? FontWeight.w800 : FontWeight.w700,
+                              color: C.black,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            priceLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              color: v.opensIntercity
+                                  ? Colors.amber.shade900
+                                  : (isSelected ? C.black : Colors.grey.shade700),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
   }
 
   Future<void> _fetchCurrentLocation({bool userInitiated = false}) async {
@@ -292,7 +447,12 @@ class _CustomerHomeState extends State<CustomerHome> {
     final distMeters = _routeDetails?.distanceMeters ?? (dropLocation != null ? LocationService.getDistanceBetween(pickupLocation, dropLocation!) : 0.0);
     final durationSecs = _routeDetails?.durationSeconds ?? (distMeters / 8.33);
     final distKm = distMeters / 1000;
-    final fare = _baseFare.round() + (distKm * _perKmRate).round();
+    final selectedVehicle = VehicleCatalog.byKey(_selectedVehicleKey);
+    final fare = VehicleCatalog.calculateLocalFare(_selectedVehicleKey, distKm, _pricingDoc);
+    final matchingOnlineLocations = _onlineRiderDetails
+        .where((r) => VehicleCatalog.matches(r.vehicleType, _selectedVehicleKey))
+        .map((r) => r.location)
+        .toList();
 
     return Stack(
       children: [
@@ -300,7 +460,7 @@ class _CustomerHomeState extends State<CustomerHome> {
           child: LiveMapView(
             pickupLocation: pickupLocation,
             dropLocation: dropLocation,
-            nearbyRiders: _onlineRiders,
+            nearbyRiders: matchingOnlineLocations,
             showRoute: dropLocation != null,
             onMapTap: _onMapTapped,
           ),
@@ -365,7 +525,7 @@ class _CustomerHomeState extends State<CustomerHome> {
                           ),
                           child: Row(
                             children: [
-                              const Icon(Icons.directions_car, color: C.yellow, size: 24),
+                              Icon(selectedVehicle.fallbackIcon, color: C.yellow, size: 24),
                               const SizedBox(width: 12),
                               Expanded(
                                 child: Column(
@@ -373,7 +533,7 @@ class _CustomerHomeState extends State<CustomerHome> {
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     Text(
-                                      _calculatingRoute ? 'Calculating route...' : 'Trip Overview',
+                                      _calculatingRoute ? 'Calculating route...' : '${selectedVehicle.displayName} • Trip Overview',
                                       style: const TextStyle(color: Colors.white70, fontSize: 12),
                                     ),
                                     Text(
@@ -390,7 +550,7 @@ class _CustomerHomeState extends State<CustomerHome> {
                         ),
                 ),
 
-                // Live Nearby Drivers Indicator Capsule
+                // Live Nearby Drivers Indicator Capsule (filtered by selected vehicle)
                 Padding(
                   padding: const EdgeInsets.only(top: 6, left: 16, right: 70),
                   child: Align(
@@ -398,12 +558,12 @@ class _CustomerHomeState extends State<CustomerHome> {
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                       decoration: BoxDecoration(
-                        color: _onlineRiders.isNotEmpty
+                        color: matchingOnlineLocations.isNotEmpty
                             ? Colors.black.withValues(alpha: 0.85)
                             : Colors.black.withValues(alpha: 0.65),
                         borderRadius: BorderRadius.circular(20),
                         border: Border.all(
-                          color: _onlineRiders.isNotEmpty ? C.yellow : Colors.white24,
+                          color: matchingOnlineLocations.isNotEmpty ? C.yellow : Colors.white24,
                           width: 1.2,
                         ),
                         boxShadow: const [
@@ -418,24 +578,29 @@ class _CustomerHomeState extends State<CustomerHome> {
                             height: 8,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              color: _onlineRiders.isNotEmpty ? const Color(0xFF10B981) : Colors.amber,
+                              color: matchingOnlineLocations.isNotEmpty ? const Color(0xFF10B981) : Colors.amber,
                             ),
                           ),
                           const SizedBox(width: 6),
                           Icon(
-                            Icons.two_wheeler,
+                            selectedVehicle.fallbackIcon,
                             size: 14,
-                            color: _onlineRiders.isNotEmpty ? C.yellow : Colors.white70,
+                            color: matchingOnlineLocations.isNotEmpty ? C.yellow : Colors.white70,
                           ),
                           const SizedBox(width: 5),
-                          Text(
-                            _onlineRiders.isNotEmpty
-                                ? '${_onlineRiders.length} ${_onlineRiders.length == 1 ? 'Driver' : 'Drivers'} Online Nearby'
-                                : 'Searching for nearby drivers...',
-                            style: TextStyle(
-                              color: _onlineRiders.isNotEmpty ? Colors.white : Colors.white70,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
+                          Flexible(
+                            child: Text(
+                              matchingOnlineLocations.isNotEmpty
+                                  ? '${matchingOnlineLocations.length} ${selectedVehicle.shortName} ${matchingOnlineLocations.length == 1 ? 'Driver' : 'Drivers'} Online Nearby'
+                                  : (_onlineRiderDetails.isNotEmpty
+                                      ? '0 ${selectedVehicle.shortName} nearby (${_onlineRiderDetails.length} other online)'
+                                      : 'Searching for ${selectedVehicle.shortName} drivers...'),
+                              style: TextStyle(
+                                color: matchingOnlineLocations.isNotEmpty ? Colors.white : Colors.white70,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ),
                         ],
@@ -526,6 +691,8 @@ class _CustomerHomeState extends State<CustomerHome> {
                     ),
                   ),
                 ],
+                const SizedBox(height: 10),
+                _buildVehicleSelectorStrip(distKm),
                 const SizedBox(height: 4),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -544,7 +711,7 @@ class _CustomerHomeState extends State<CustomerHome> {
                 ),
                 const SizedBox(height: 6),
                 PrimaryButton(
-                  'Continue',
+                  dropLocation == null ? 'Continue' : 'Continue • ${selectedVehicle.shortName}',
                   onTap: dropLocation == null ? null : () => _showFare(context, distMeters, durationSecs, fare, distKm),
                 ),
               ],
@@ -556,6 +723,7 @@ class _CustomerHomeState extends State<CustomerHome> {
   }
 
   void _showFare(BuildContext context, double distMeters, double durationSecs, int fare, double distKm) {
+    final selectedVehicle = VehicleCatalog.byKey(_selectedVehicleKey);
     showModalBottomSheet(
       context: context,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
@@ -566,15 +734,58 @@ class _CustomerHomeState extends State<CustomerHome> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text('Ride summary', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 16),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: C.yellow.withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: C.yellow),
+              ),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: Image.asset(
+                      selectedVehicle.imageAsset,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Icon(selectedVehicle.fallbackIcon, size: 32, color: C.black),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          selectedVehicle.displayName,
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: C.black),
+                        ),
+                        Text(
+                          selectedVehicle.subtitle,
+                          style: const TextStyle(fontSize: 11.5, color: Colors.black54),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Text(
+                    'PKR $fare',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: C.black),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
             Text('$pickup  →  $drop', style: const TextStyle(color: Colors.black54)),
             const Divider(height: 24),
+            _Row('Vehicle', selectedVehicle.displayName),
             _Row('Distance', LocationService.formatDistance(distMeters)),
             _Row('Estimated travel time', LocationService.formatDuration(durationSecs)),
             _Row('Estimated fare', 'PKR $fare'),
             const _Row('Payment method', 'Cash'),
             const SizedBox(height: 20),
-            PrimaryButton('Request Ride', onTap: () async {
+            PrimaryButton('Request ${selectedVehicle.shortName}', onTap: () async {
               final nav = Navigator.of(context);
               final messenger = ScaffoldMessenger.of(context);
 
@@ -643,10 +854,16 @@ class _CustomerHomeState extends State<CustomerHome> {
                   dropLocation: dropLocation!,
                   estimatedFare: fare.toDouble(),
                   distanceKm: distKm,
+                  requestedVehicleType: _selectedVehicleKey,
                 );
                 if (mounted) {
                   nav.push(
-                    MaterialPageRoute(builder: (_) => SearchingScreen(rideId: rideId)),
+                    MaterialPageRoute(
+                      builder: (_) => SearchingScreen(
+                        rideId: rideId,
+                        vehicleKey: _selectedVehicleKey,
+                      ),
+                    ),
                   );
                 }
               } catch (e) {
@@ -1402,7 +1619,12 @@ class _SearchLocationScreenState extends State<SearchLocationScreen> {
 
 class SearchingScreen extends StatefulWidget {
   final String rideId;
-  const SearchingScreen({super.key, required this.rideId});
+  final String vehicleKey;
+  const SearchingScreen({
+    super.key,
+    required this.rideId,
+    this.vehicleKey = 'Bike',
+  });
 
   @override
   State<SearchingScreen> createState() => _SearchingScreenState();
@@ -1504,10 +1726,28 @@ class _SearchingScreenState extends State<SearchingScreen> {
               padding: const EdgeInsets.all(24),
               child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
                 const SizedBox(width: 90, height: 90, child: CircularProgressIndicator(color: C.yellow, strokeWidth: 8)),
-                const SizedBox(height: 28),
-                const Text('Finding nearby riders…', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 20),
+                SizedBox(
+                  height: 54,
+                  width: 54,
+                  child: Image.asset(
+                    VehicleCatalog.imageAssetFor(widget.vehicleKey),
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, __, ___) => Icon(VehicleCatalog.iconFor(widget.vehicleKey), size: 40, color: C.black),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  'Finding nearby ${VehicleCatalog.displayNameFor(widget.vehicleKey)}…',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
+                ),
                 const SizedBox(height: 8),
-                const Text('Looking for nearby drivers (up to 90s)…', style: TextStyle(color: Colors.black54)),
+                Text(
+                  'Sending request only to ${VehicleCatalog.byKey(widget.vehicleKey).shortName} drivers (up to 90s)…',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.black54),
+                ),
                 const SizedBox(height: 40),
                 PrimaryButton(
                   'Cancel request',

@@ -1,7 +1,7 @@
 name: shango
 description: ShanGo ride-booking app (UI only, dummy data).
 publish_to: 'none'
-version: 1.0.3+4
+version: 1.0.4+5
 environment:
   sdk: '>=3.0.0 <4.0.0'
 dependencies:
@@ -29,5 +29,6 @@ flutter:
   uses-material-design: true
   assets:
     - assets/images/
+    - assets/images/vehicles/
     - assets/data/
     - assets/sounds/

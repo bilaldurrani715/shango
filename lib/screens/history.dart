@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/location_service.dart';
 import '../services/ride_service.dart';
@@ -266,7 +267,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 _plateController.text = data['plateNumber'];
               }
               if (data['vehicleType'] != null) {
-                _vehicleType = data['vehicleType'];
+                _vehicleType = VehicleCatalog.normalizeKey(data['vehicleType'].toString());
               }
             });
           }
@@ -454,13 +455,28 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     const Text('Vehicle info', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
                     const SizedBox(height: 12),
                     DropdownButtonFormField<String>(
-                      initialValue: _vehicleType,
-                      decoration: const InputDecoration(labelText: 'Vehicle type', prefixIcon: Icon(Icons.two_wheeler)),
-                      items: const [
-                        DropdownMenuItem(value: 'Bike', child: Text('Motorbike / Scooter')),
-                        DropdownMenuItem(value: 'Auto', child: Text('Rickshaw / Auto')),
-                        DropdownMenuItem(value: 'Car', child: Text('Car / Taxi')),
-                      ],
+                      initialValue: VehicleCatalog.normalizeKey(_vehicleType),
+                      decoration: const InputDecoration(labelText: 'Vehicle type', prefixIcon: Icon(Icons.commute)),
+                      items: VehicleCatalog.driverVehicleOptions
+                          .map(
+                            (v) => DropdownMenuItem(
+                              value: v.key,
+                              child: Row(
+                                children: [
+                                  Image.asset(
+                                    v.imageAsset,
+                                    width: 24,
+                                    height: 24,
+                                    fit: BoxFit.contain,
+                                    errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, size: 18),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(v.displayName),
+                                ],
+                              ),
+                            ),
+                          )
+                          .toList(),
                       onChanged: (v) => setState(() => _vehicleType = v ?? 'Bike'),
                     ),
                     const SizedBox(height: 14),

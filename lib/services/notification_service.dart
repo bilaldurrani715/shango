@@ -6,7 +6,11 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import '../screens/admin_panel.dart';
 import '../screens/incoming_ride_screen.dart';
+import '../screens/intercity_screen.dart';
+import '../screens/notifications_screen.dart';
+import '../screens/rider.dart';
 
 /// Top-level background message handler for FCM (invoked by OS in background and terminated states)
 @pragma('vm:entry-point')
@@ -32,6 +36,11 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   }
 
   if (type == 'NEW_RIDE_REQUEST' && rideId != null) {
+    final isRider = await NotificationService.isCurrentUserRider();
+    if (!isRider) {
+      debugPrint('FCM Background: Ignoring NEW_RIDE_REQUEST (current user is not a rider).');
+      return;
+    }
     final fare = message.data['estimated_fare'] ?? '300';
     final pickup = message.data['pickup_address'] ?? 'Nearby Pickup';
     final drop = message.data['drop_address'] ?? 'Destination';
@@ -57,12 +66,13 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       ),
     );
 
+    final vehicle = message.data['vehicle_label'] ?? message.data['vehicle_type'] ?? 'Ride';
     await localNotifications.show(
       notifId,
-      'NEW RIDE REQUEST! (PKR $fare)',
-      'A passenger nearby is requesting a ride. Tap to view and accept.',
+      'NEW ${vehicle.toString().toUpperCase()} REQUEST! (PKR $fare)',
+      'A passenger nearby is requesting a $vehicle. Tap to view and accept.',
       NotificationDetails(android: androidDetails),
-      payload: rideId,
+      payload: 'ride:$rideId',
     );
   } else if ((type == 'RIDE_CANCELLED' || type == 'RIDE_NO_LONGER_AVAILABLE') && rideId != null) {
     final notifId = (rideId.hashCode.abs()) % 1000000;
@@ -113,6 +123,85 @@ class NotificationService {
   StreamSubscription? _liveNotifSub;
   final Set<String> _shownNotificationIds = {};
 
+  /// Check whether the currently authenticated user is an active driver (`role == 'rider'`)
+  static Future<bool> isCurrentUserRider() async {
+    try {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) return false;
+      final snap = await FirebaseFirestore.instance.collection('users').doc(uid).get();
+      if (!snap.exists) return false;
+      final data = snap.data();
+      return data?['role'] == 'rider' && data?['isSuspended'] != true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Route user to the appropriate screen based on notification type & referenceId
+  static Future<void> navigateByNotificationData({String? type, String? referenceId}) async {
+    final nav = navigatorKey?.currentState;
+    if (nav == null) return;
+
+    final t = (type ?? '').trim();
+    final ref = (referenceId ?? '').trim();
+
+    if (t == 'NEW_RIDE_REQUEST' || t == 'ride') {
+      if (ref.isNotEmpty && await isCurrentUserRider()) {
+        nav.push(MaterialPageRoute(builder: (_) => IncomingRideRequestScreen(rideId: ref)));
+      }
+      return;
+    }
+
+    if (t == 'intercity_booking' || t == 'INTERCITY_NEW_BOOKING' || t == 'driver_declined_intercity') {
+      nav.push(MaterialPageRoute(builder: (_) => const AdminPanelScreen(initialTabIndex: 4)));
+      return;
+    }
+
+    if (t == 'driver_registered') {
+      nav.push(MaterialPageRoute(builder: (_) => const AdminPanelScreen(initialTabIndex: 1)));
+      return;
+    }
+
+    if (t == 'role_switch_request') {
+      nav.push(MaterialPageRoute(builder: (_) => const AdminPanelScreen(initialTabIndex: 3)));
+      return;
+    }
+
+    if (t == 'admin' || t == 'trip_cancelled') {
+      nav.push(MaterialPageRoute(builder: (_) => const NotificationsScreen(isAdminView: true)));
+      return;
+    }
+
+    if (t == 'trip_assigned') {
+      nav.push(MaterialPageRoute(builder: (_) => const RiderAssignedIntercityScreen()));
+      return;
+    }
+
+    if (t == 'fare_confirmed' || t == 'trip_confirmed' || t == 'price_offer' || t == 'price_accepted') {
+      nav.push(MaterialPageRoute(builder: (_) => const IntercityBookingScreen(initialTabIndex: 1)));
+      return;
+    }
+
+    if (ref.isNotEmpty) {
+      nav.push(MaterialPageRoute(builder: (_) => const NotificationsScreen()));
+    }
+  }
+
+  /// Parse encoded payload string ('type:referenceId') from local notifications and route
+  static void handleNotificationPayload(String? rawPayload) {
+    if (rawPayload == null || rawPayload.trim().isEmpty) return;
+    final clean = rawPayload.trim();
+    final colonIdx = clean.indexOf(':');
+    if (colonIdx > 0) {
+      final type = clean.substring(0, colonIdx);
+      final ref = clean.substring(colonIdx + 1);
+      navigateByNotificationData(type: type, referenceId: ref);
+    } else {
+      // Legacy bare ID defaults to incoming ride request
+      navigateToIncomingRide(clean);
+    }
+  }
+
   /// Route user directly to IncomingRideRequestScreen when notification is clicked
   static void navigateToIncomingRide(String rideId) {
     if (rideId.isEmpty) return;
@@ -159,9 +248,7 @@ class NotificationService {
         initSettings,
         onDidReceiveNotificationResponse: (NotificationResponse response) {
           debugPrint('Notification clicked with payload: ${response.payload}');
-          if (response.payload != null && response.payload!.isNotEmpty) {
-            navigateToIncomingRide(response.payload!);
-          }
+          handleNotificationPayload(response.payload);
         },
       );
 
@@ -179,11 +266,17 @@ class NotificationService {
       }
 
       // 4. Foreground FCM message listener
-      FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+      FirebaseMessaging.onMessage.listen((RemoteMessage message) async {
         final type = message.data['type'];
         final rideId = message.data['ride_request_id'] ?? message.data['rideId'];
+        final refId = message.data['referenceId'] ?? message.data['reference_id'] ?? message.data['booking_id'] ?? rideId;
 
         if (type == 'NEW_RIDE_REQUEST' && rideId != null) {
+          final isRider = await isCurrentUserRider();
+          if (!isRider) {
+            debugPrint('Ignoring foreground NEW_RIDE_REQUEST (current user is not a rider).');
+            return;
+          }
           // Broadcast to active UI
           incomingRideStream.add(message.data);
 
@@ -194,6 +287,7 @@ class NotificationService {
             pickup: message.data['pickup_address'] ?? 'Nearby Pickup',
             drop: message.data['drop_address'] ?? 'Destination',
             distanceKm: message.data['distance_km'] ?? '2.0',
+            vehicleLabel: message.data['vehicle_label'] ?? message.data['vehicle_type'],
           );
         } else if ((type == 'RIDE_CANCELLED' || type == 'RIDE_NO_LONGER_AVAILABLE') && rideId != null) {
           cancelRideNotification(rideId);
@@ -201,10 +295,13 @@ class NotificationService {
         } else {
           final notification = message.notification;
           if (notification != null) {
+            final payload = (type != null && type.toString().isNotEmpty)
+                ? '$type:${refId ?? ''}'
+                : refId?.toString();
             showLocalNotification(
               title: notification.title ?? 'ShanGo Alert',
               body: notification.body ?? '',
-              payload: message.data['referenceId'] ?? message.data['ride_request_id'],
+              payload: payload,
             );
           }
         }
@@ -236,19 +333,30 @@ class NotificationService {
 
       // 7. Handle notification tap when app was opened from background
       FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
-        final rideId = message.data['ride_request_id'] ?? message.data['rideId'] ?? message.data['referenceId'];
-        if (rideId != null) {
-          navigateToIncomingRide(rideId);
-        }
+        final type = message.data['type']?.toString();
+        final refId = (message.data['ride_request_id'] ??
+                message.data['rideId'] ??
+                message.data['booking_id'] ??
+                message.data['reference_id'] ??
+                message.data['referenceId'])
+            ?.toString();
+        navigateByNotificationData(type: type, referenceId: refId);
       });
 
       // 8. Handle notification tap when app was launched from terminated state via FCM
       final initialMessage = await _fcm.getInitialMessage();
       if (initialMessage != null) {
-        final rideId = initialMessage.data['ride_request_id'] ?? initialMessage.data['rideId'] ?? initialMessage.data['referenceId'];
-        if (rideId != null) {
-          Future.delayed(const Duration(milliseconds: 700), () => navigateToIncomingRide(rideId));
-        }
+        final type = initialMessage.data['type']?.toString();
+        final refId = (initialMessage.data['ride_request_id'] ??
+                initialMessage.data['rideId'] ??
+                initialMessage.data['booking_id'] ??
+                initialMessage.data['reference_id'] ??
+                initialMessage.data['referenceId'])
+            ?.toString();
+        Future.delayed(
+          const Duration(milliseconds: 700),
+          () => navigateByNotificationData(type: type, referenceId: refId),
+        );
       }
 
       // 9. Handle notification tap when app was launched from terminated state via local notification
@@ -256,7 +364,7 @@ class NotificationService {
       if (launchDetails != null && launchDetails.didNotificationLaunchApp) {
         final payload = launchDetails.notificationResponse?.payload;
         if (payload != null && payload.isNotEmpty) {
-          Future.delayed(const Duration(milliseconds: 700), () => navigateToIncomingRide(payload));
+          Future.delayed(const Duration(milliseconds: 700), () => handleNotificationPayload(payload));
         }
       }
 
@@ -274,9 +382,11 @@ class NotificationService {
     required String pickup,
     required String drop,
     required String distanceKm,
+    String? vehicleLabel,
   }) async {
     try {
       final notifId = (rideId.hashCode.abs()) % 1000000;
+      final vLabel = (vehicleLabel != null && vehicleLabel.isNotEmpty) ? vehicleLabel : 'Ride';
       final androidDetails = AndroidNotificationDetails(
         rideRequestChannel.id,
         rideRequestChannel.name,
@@ -292,7 +402,7 @@ class NotificationService {
         icon: '@mipmap/ic_launcher',
         color: const Color(0xFFF4C20D),
         styleInformation: BigTextStyleInformation(
-          'Pickup: $pickup\nDestination: $drop\nFare: PKR $fare (Cash) • $distanceKm km\nTap to view and accept.',
+          'Vehicle: $vLabel\nPickup: $pickup\nDestination: $drop\nFare: PKR $fare (Cash) • $distanceKm km\nTap to view and accept.',
         ),
       );
       final details = NotificationDetails(
@@ -307,10 +417,10 @@ class NotificationService {
 
       await _localNotifications.show(
         notifId,
-        'NEW RIDE REQUEST! (PKR $fare)',
-        'A passenger nearby is requesting a ride. Tap to view and accept.',
+        'NEW ${vLabel.toUpperCase()} REQUEST! (PKR $fare)',
+        'A passenger nearby is requesting a $vLabel. Tap to view and accept.',
         details,
-        payload: rideId,
+        payload: 'ride:$rideId',
       );
     } catch (e) {
       debugPrint('Error displaying incoming ride notification: $e');
@@ -327,12 +437,50 @@ class NotificationService {
     }
   }
 
-  /// Save FCM Device Token to Firestore users and online_riders collections
+  /// Save FCM Device Token to Firestore users, deduplicate across accounts on the same phone,
+  /// and keep online_riders clean for non-rider accounts.
   Future<void> saveUserFcmToken(String uid, {String? customToken}) async {
     try {
       final token = customToken ?? await _fcm.getToken();
       if (token != null && token.isNotEmpty) {
         final batch = _firestore.batch();
+
+        // Check current user role
+        final userDoc = await _firestore.collection('users').doc(uid).get();
+        final role = (userDoc.data()?['role'] as String?) ?? 'customer';
+
+        // Remove this device token from any previous account that used this phone
+        final staleUsers = await _firestore
+            .collection('users')
+            .where('fcmToken', isEqualTo: token)
+            .get();
+        for (final doc in staleUsers.docs) {
+          if (doc.id != uid) {
+            batch.set(
+              doc.reference,
+              {'fcmToken': FieldValue.delete()},
+              SetOptions(merge: true),
+            );
+          }
+        }
+
+        final staleOnline = await _firestore
+            .collection('online_riders')
+            .where('fcmToken', isEqualTo: token)
+            .get();
+        for (final doc in staleOnline.docs) {
+          if (doc.id != uid) {
+            batch.set(
+              doc.reference,
+              {
+                'isOnline': false,
+                'fcmToken': FieldValue.delete(),
+              },
+              SetOptions(merge: true),
+            );
+          }
+        }
+
         batch.set(
           _firestore.collection('users').doc(uid),
           {
@@ -341,16 +489,32 @@ class NotificationService {
           },
           SetOptions(merge: true),
         );
-        batch.set(
-          _firestore.collection('online_riders').doc(uid),
-          {
-            'fcmToken': token,
-            'fcmTokenUpdatedAt': FieldValue.serverTimestamp(),
-          },
-          SetOptions(merge: true),
-        );
+
+        final onlineDoc = await _firestore.collection('online_riders').doc(uid).get();
+        if (onlineDoc.exists) {
+          if (role == 'rider') {
+            batch.set(
+              _firestore.collection('online_riders').doc(uid),
+              {
+                'fcmToken': token,
+                'fcmTokenUpdatedAt': FieldValue.serverTimestamp(),
+              },
+              SetOptions(merge: true),
+            );
+          } else {
+            batch.set(
+              _firestore.collection('online_riders').doc(uid),
+              {
+                'isOnline': false,
+                'fcmToken': FieldValue.delete(),
+              },
+              SetOptions(merge: true),
+            );
+          }
+        }
+
         await batch.commit();
-        debugPrint('Saved FCM Token for user & online rider $uid: $token');
+        debugPrint('Saved FCM Token for user $uid (role=$role): $token');
       }
     } catch (e) {
       debugPrint('Error saving FCM Token: $e');
@@ -412,10 +576,12 @@ class NotificationService {
           _shownNotificationIds.add(id);
           // Only pop up status bar if notification is newly created
           if (createdAt == null || createdAt.isAfter(initTime)) {
+            final nType = (n['type'] ?? (isAdmin ? 'admin' : 'general')).toString();
+            final refId = (n['referenceId'] ?? '').toString();
             showLocalNotification(
               title: n['title'] ?? 'ShanGo Alert',
               body: n['body'] ?? '',
-              payload: n['referenceId'],
+              payload: '$nType:$refId',
             );
           }
         }
@@ -738,11 +904,14 @@ class NotificationService {
     required String passengerName,
     required String fromCity,
     required String toCity,
-    required int fare,
+    int? fare,
+    String? vehicleType,
     required String bookingId,
   }) async {
-    final title = '🛣️ New Booking: $fromCity ➔ $toCity';
-    final body = '$passengerName requested an on-demand ride ($fromCity ➔ $toCity) for PKR $fare. Driver assignment needed.';
+    final title = '🛣️ New Intercity Booking: $fromCity ➔ $toCity';
+    final vehicleStr = (vehicleType != null && vehicleType.isNotEmpty) ? vehicleType : 'Vehicle';
+    final fareNote = (fare != null && fare > 0) ? ' (Final Fare: PKR $fare)' : ' • Final fare & driver assignment needed.';
+    final body = '$passengerName booked $vehicleStr ($fromCity ➔ $toCity)$fareNote Tap to confirm booking & assign driver.';
 
     await sendNotification(
       recipientUid: 'admin',
@@ -750,6 +919,61 @@ class NotificationService {
       title: title,
       body: body,
       type: 'intercity_booking',
+      referenceId: bookingId,
+      extraData: {
+        'fromCity': fromCity,
+        'toCity': toCity,
+        'vehicleType': vehicleStr,
+        'bookingId': bookingId,
+      },
+    );
+  }
+
+  /// Notify Passenger: Admin Confirmed Booking & Set Final Amount
+  Future<void> notifyPassengerFareConfirmed({
+    required String passengerUid,
+    required String fromCity,
+    required String toCity,
+    required int finalFare,
+    required String bookingId,
+    String? adminNote,
+  }) async {
+    final title = '✅ Booking Confirmed • Final Fare PKR $finalFare';
+    final body = 'Your City-to-City booking ($fromCity ➔ $toCity) is confirmed by Admin.\nFinal Amount: PKR $finalFare.${adminNote != null && adminNote.isNotEmpty ? "\nNote: $adminNote" : ""}';
+
+    await sendNotification(
+      recipientUid: passengerUid,
+      recipientRole: 'customer',
+      title: title,
+      body: body,
+      type: 'fare_confirmed',
+      referenceId: bookingId,
+      extraData: {
+        'fromCity': fromCity,
+        'toCity': toCity,
+        'fare': finalFare,
+        'bookingId': bookingId,
+      },
+    );
+  }
+
+  /// Notify Admin: Assigned Driver Declined Intercity Trip (Out of City / Busy)
+  Future<void> notifyAdminDriverDeclinedIntercity({
+    required String driverName,
+    required String fromCity,
+    required String toCity,
+    required String reason,
+    required String bookingId,
+  }) async {
+    final title = '⚠️ Driver Declined: $fromCity ➔ $toCity';
+    final body = '$driverName declined the booking ($fromCity ➔ $toCity). Reason: $reason. Tap to reassign another driver.';
+
+    await sendNotification(
+      recipientUid: 'admin',
+      recipientRole: 'admin',
+      title: title,
+      body: body,
+      type: 'driver_declined_intercity',
       referenceId: bookingId,
     );
   }

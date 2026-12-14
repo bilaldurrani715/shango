@@ -1,6 +1,10 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
+import '../services/location_service.dart';
 import '../services/notification_service.dart';
 import '../services/ride_service.dart';
 import '../services/app_version_service.dart';
@@ -534,37 +538,20 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
 
   bool _matchesVehicle(String? vehicleType, String filterKey) {
     if (filterKey == 'all') return true;
-    final v = (vehicleType ?? 'Bike').trim().toLowerCase();
-    if (filterKey == 'bike') {
-      return v.contains('bike') || v.contains('motor') || v.contains('scooter') || v.isEmpty;
-    }
-    if (filterKey == 'car') {
-      return v.contains('car') || v.contains('taxi') || v.contains('sedan') || v.contains('cab');
-    }
-    if (filterKey == 'auto') {
-      return v.contains('auto') || v.contains('rickshaw');
-    }
-    if (filterKey == 'other') {
-      final isBike = v.contains('bike') || v.contains('motor') || v.contains('scooter') || v.isEmpty;
-      final isCar = v.contains('car') || v.contains('taxi') || v.contains('sedan') || v.contains('cab');
-      final isAuto = v.contains('auto') || v.contains('rickshaw');
-      return !isBike && !isCar && !isAuto;
-    }
-    return true;
+    return VehicleCatalog.normalizeKey(vehicleType) == filterKey;
   }
 
   IconData _getVehicleIcon(String? vehicleType) {
-    final v = (vehicleType ?? '').trim().toLowerCase();
-    if (v.contains('car') || v.contains('taxi') || v.contains('sedan') || v.contains('cab')) {
-      return Icons.directions_car;
-    }
-    if (v.contains('auto') || v.contains('rickshaw')) {
-      return Icons.electric_rickshaw;
-    }
-    if (v.contains('hiace') || v.contains('van') || v.contains('shuttle')) {
-      return Icons.airport_shuttle;
-    }
-    return Icons.two_wheeler;
+    return VehicleCatalog.iconFor(vehicleType);
+  }
+
+  String _formatAgo(dynamic ts) {
+    if (ts is! Timestamp) return '';
+    final diff = DateTime.now().difference(ts.toDate());
+    if (diff.inSeconds < 60) return 'Just now';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+    if (diff.inHours < 24) return '${diff.inHours}h ago';
+    return '${diff.inDays}d ago';
   }
 
   Widget _buildRidersTab() {
@@ -576,10 +563,6 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
         }
 
         final allRiders = snapshot.data ?? [];
-        final bikeCount = allRiders.where((r) => _matchesVehicle(r['vehicleType'] as String?, 'bike')).length;
-        final carCount = allRiders.where((r) => _matchesVehicle(r['vehicleType'] as String?, 'car')).length;
-        final autoCount = allRiders.where((r) => _matchesVehicle(r['vehicleType'] as String?, 'auto')).length;
-        final otherCount = allRiders.where((r) => _matchesVehicle(r['vehicleType'] as String?, 'other')).length;
 
         final filteredRiders = allRiders.where((r) {
           final isApproved = r['isApproved'] == true;
@@ -597,7 +580,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
             final model = (r['vehicleModel'] as String? ?? '').toLowerCase();
             final cnic = (r['cnic'] as String? ?? r['cnicNumber'] as String? ?? '').toLowerCase();
             final email = (r['email'] as String? ?? '').toLowerCase();
-            final city = (r['city'] as String? ?? '').toLowerCase();
+            final city = (r['lastCity'] as String? ?? r['city'] as String? ?? '').toLowerCase();
 
             final q = _riderSearchQuery;
             final matches = name.contains(q) ||
@@ -699,15 +682,13 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                     child: Row(
                       children: [
                         _buildVehicleFilterChip('All Vehicles (${allRiders.length})', 'all', Icons.commute),
-                        const SizedBox(width: 8),
-                        _buildVehicleFilterChip('Bikes ($bikeCount)', 'bike', Icons.two_wheeler),
-                        const SizedBox(width: 8),
-                        _buildVehicleFilterChip('Cars ($carCount)', 'car', Icons.directions_car),
-                        const SizedBox(width: 8),
-                        _buildVehicleFilterChip('Auto / Rickshaw ($autoCount)', 'auto', Icons.electric_rickshaw),
-                        if (otherCount > 0) ...[
+                        for (final v in VehicleCatalog.driverVehicleOptions) ...[
                           const SizedBox(width: 8),
-                          _buildVehicleFilterChip('Others ($otherCount)', 'other', Icons.more_horiz),
+                          _buildVehicleFilterChip(
+                            '${v.shortName} (${allRiders.where((r) => _matchesVehicle(r['vehicleType'] as String?, v.key)).length})',
+                            v.key,
+                            v.fallbackIcon,
+                          ),
                         ],
                       ],
                     ),
@@ -854,17 +835,25 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     final isApproved = rider['isApproved'] == true;
     final isSuspended = rider['isSuspended'] == true;
     final isDriverAdmin = rider['isAdmin'] == true || rider['role'] == 'admin';
+    final bool isOnlineNow = rider['isOnlineNow'] == true;
+    final double? lastLat = (rider['lastLat'] as num?)?.toDouble();
+    final double? lastLng = (rider['lastLng'] as num?)?.toDouble();
+    final bool hasGps = lastLat != null && lastLng != null && (lastLat != 0.0 || lastLng != 0.0);
+    final String lastCity = (rider['lastCity'] as String?) ?? '';
+    final String lastAddress = (rider['lastAddress'] as String?) ?? '';
+    final String locAgo = _formatAgo(rider['lastLocationUpdatedAt']);
+    final String displayVehicle = VehicleCatalog.displayNameFor(vehicleType);
 
-    // Format vehicle summary: e.g. "Honda (FB3361) · Bike"
+    // Format vehicle summary: e.g. "Honda (FB3361) · Motorcycle"
     String vehicleSummary;
     if (vehicleModel.isNotEmpty && plateNumber.isNotEmpty) {
-      vehicleSummary = '$vehicleModel ($plateNumber) · $vehicleType';
+      vehicleSummary = '$vehicleModel ($plateNumber) · $displayVehicle';
     } else if (vehicleModel.isNotEmpty) {
-      vehicleSummary = '$vehicleModel · $vehicleType';
+      vehicleSummary = '$vehicleModel · $displayVehicle';
     } else if (plateNumber.isNotEmpty) {
-      vehicleSummary = '$plateNumber · $vehicleType';
+      vehicleSummary = '$plateNumber · $displayVehicle';
     } else {
-      vehicleSummary = 'Motorbike · $vehicleType';
+      vehicleSummary = displayVehicle;
     }
 
     Color badgeBg;
@@ -1094,8 +1083,63 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
             ],
           ),
 
-          // 4. SCHEDULED TRIPS TAG
+          // 4. LIVE GPS LOCATION + SCHEDULED TRIPS TAG
           const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: hasGps ? const Color(0xFFEFF6FF) : const Color(0xFFF3F4F6),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: hasGps ? const Color(0xFFBFDBFE) : const Color(0xFFE5E7EB)),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  isOnlineNow ? Icons.my_location : (hasGps ? Icons.location_on : Icons.location_off_outlined),
+                  size: 16,
+                  color: isOnlineNow ? const Color(0xFF166534) : (hasGps ? const Color(0xFF1E40AF) : Colors.grey),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    hasGps
+                        ? '${isOnlineNow ? "ONLINE" : "Last GPS"}: ${lastCity.isNotEmpty ? lastCity : "${lastLat.toStringAsFixed(3)}, ${lastLng.toStringAsFixed(3)}"}${lastAddress.isNotEmpty && !lastAddress.contains(lastCity) ? " ($lastAddress)" : ""}${locAgo.isNotEmpty ? " • $locAgo" : ""}'
+                        : 'Current GPS not picked yet (driver offline / not opened app)',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: hasGps ? const Color(0xFF1E3A8A) : Colors.grey.shade600,
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (hasGps) ...[
+                  const SizedBox(width: 6),
+                  InkWell(
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => AdminFleetMapScreen(focusDriverUid: uid)),
+                      );
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: C.black,
+                        borderRadius: BorderRadius.circular(7),
+                      ),
+                      child: const Text(
+                        'Map',
+                        style: TextStyle(color: C.yellow, fontSize: 10.5, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
@@ -2259,10 +2303,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     final isRoundTrip = booking['isRoundTrip'] == true || booking['tripType'] == 'two_way';
     final vehicle = booking['vehicleType'] ?? 'Car';
     final fare = (booking['fare'] as num?)?.toInt() ?? 0;
-    final originalFare = (booking['originalFare'] as num?)?.toInt() ?? fare;
-    final offeredFare = (booking['offeredFare'] as num?)?.toInt();
-    final negotiationStatus = booking['negotiationStatus'] ?? 'standard';
-    final adminMessage = booking['adminMessage'];
+    final bool fareConfirmed = booking['fareConfirmed'] == true && fare > 0;
+    final standardFare = (booking['standardFare'] as num?)?.toInt() ?? 0;
     final scheduledDate = booking['scheduledDate'] ?? '';
     final scheduledTime = booking['scheduledTime'] ?? '';
     final returnDate = booking['returnDate'];
@@ -2274,18 +2316,16 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     final dropAddress = booking['dropAddress'] ?? '';
     final pickupCoordinates = booking['pickupCoordinates'] as Map<String, dynamic>?;
     final dropCoordinates = booking['dropCoordinates'] as Map<String, dynamic>?;
+    final lastDeclinedBy = booking['lastDeclinedBy'] as String?;
+    final lastDeclineReason = booking['lastDeclineReason'] as String?;
 
-    final bool isUnderReview = negotiationStatus == 'under_review' || status == 'under_negotiation';
+    final bool needsFinalFare = !fareConfirmed && fare <= 0;
 
     Color statusBg = Colors.amber.shade100;
     Color statusFg = Colors.amber.shade900;
     String statusLabel = 'SCHEDULED';
 
-    if (status == 'confirmed' || riderName != null) {
-      statusBg = const Color(0xFFDCFCE7);
-      statusFg = const Color(0xFF166534);
-      statusLabel = 'CONFIRMED';
-    } else if (status == 'completed') {
+    if (status == 'completed') {
       statusBg = const Color(0xFFDBEAFE);
       statusFg = const Color(0xFF1E40AF);
       statusLabel = 'COMPLETED';
@@ -2293,10 +2333,14 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
       statusBg = const Color(0xFFFEE2E2);
       statusFg = const Color(0xFF991B1B);
       statusLabel = 'CANCELLED';
-    } else if (isUnderReview) {
+    } else if (status == 'confirmed' || riderName != null) {
+      statusBg = const Color(0xFFDCFCE7);
+      statusFg = const Color(0xFF166534);
+      statusLabel = 'CONFIRMED';
+    } else if (needsFinalFare) {
       statusBg = const Color(0xFFFEF3C7);
       statusFg = const Color(0xFF92400E);
-      statusLabel = 'PRICE OFFER';
+      statusLabel = 'SET FINAL FARE';
     } else if (riderName == null) {
       statusBg = const Color(0xFFFFEDD5);
       statusFg = const Color(0xFF9A3412);
@@ -2308,10 +2352,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
         color: Colors.white,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: isUnderReview
+          color: needsFinalFare
               ? Colors.amber.shade400
               : (riderName == null ? Colors.orange.shade300 : const Color(0xFFE5E7EB)),
-          width: (isUnderReview || riderName == null) ? 1.5 : 1,
+          width: (needsFinalFare || riderName == null) ? 1.5 : 1,
         ),
         boxShadow: const [
           BoxShadow(
@@ -2402,8 +2446,12 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'PKR $fare',
-                          style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: C.black),
+                          fare > 0 ? 'PKR $fare' : 'Pending Fare',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w900,
+                            fontSize: fare > 0 ? 16 : 12.5,
+                            color: fare > 0 ? C.black : Colors.orange.shade900,
+                          ),
                         ),
                       ],
                     ),
@@ -2413,8 +2461,32 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
             ),
           ),
 
-          // Negotiation banner if passenger submitted a custom offer
-          if (isUnderReview && offeredFare != null) ...[
+          // Admin Final Fare Control Banner & Driver Decline Alert
+          if (lastDeclinedBy != null && lastDeclinedBy.isNotEmpty && riderName == null) ...[
+            Container(
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.red.shade50,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.red.shade200),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.warning_amber_rounded, color: Colors.red, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Previous driver ($lastDeclinedBy) declined: ${lastDeclineReason ?? "Unavailable"}. Please reassign.',
+                      style: TextStyle(fontSize: 11.5, color: Colors.red.shade900, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          if (needsFinalFare && status != 'completed' && status != 'cancelled') ...[
             Container(
               margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
               padding: const EdgeInsets.all(12),
@@ -2423,94 +2495,32 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: Colors.amber.shade300),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.local_offer, color: Color(0xFFD97706), size: 18),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'Passenger Proposed Fare: PKR $offeredFare (Standard: PKR $originalFare)',
-                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF92400E)),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.green.shade700,
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          ),
-                          onPressed: () async {
-                            await _rideService.adminApproveNegotiatedPrice(id, offeredFare);
-                            final passengerUid = booking['customerId'] ?? booking['userId'];
-                            if (passengerUid != null && passengerUid.isNotEmpty) {
-                              await NotificationService().notifyPassengerPriceAccepted(
-                                passengerUid: passengerUid,
-                                fromCity: from,
-                                toCity: to,
-                                acceptedFare: offeredFare,
-                                bookingId: id,
-                              );
-                            }
-                            if (mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Offer of PKR $offeredFare accepted! Now assigning driver.')));
-                              _showAssignDriverDialog(id, {...booking, 'fare': offeredFare});
-                            }
-                          },
-                          child: Text('Accept PKR $offeredFare', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11.5)),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      OutlinedButton(
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        ),
-                        onPressed: () => _showCounterOfferDialog(
-                          id,
-                          offeredFare,
-                          originalFare,
-                          passengerUid: booking['customerId'] ?? booking['userId'],
-                          fromCity: from,
-                          toCity: to,
-                        ),
-                        child: const Text('Counter', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
-                      ),
-                      const SizedBox(width: 6),
-                      IconButton(
-                        constraints: const BoxConstraints(),
-                        padding: const EdgeInsets.all(6),
-                        icon: const Icon(Icons.close, color: Colors.red, size: 18),
-                        onPressed: () => _showRejectOfferDialog(id),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ] else if (negotiationStatus == 'admin_countered') ...[
-            Container(
-              margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(color: Colors.blue.shade50, borderRadius: BorderRadius.circular(10)),
               child: Row(
                 children: [
-                  const Icon(Icons.hourglass_top, color: Colors.blue, size: 16),
+                  const Icon(Icons.payments_outlined, color: Color(0xFFD97706), size: 20),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Counter offer PKR $fare sent to passenger.${adminMessage != null ? " ($adminMessage)" : ""}',
-                      style: TextStyle(fontSize: 11.5, color: Colors.blue.shade900, fontWeight: FontWeight.w600),
+                      standardFare > 0
+                          ? 'Final fare not set yet (Route Ref: PKR $standardFare)'
+                          : 'Please set the final amount for this booking.',
+                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12, color: Color(0xFF92400E)),
                     ),
+                  ),
+                  const SizedBox(width: 8),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: C.black,
+                      foregroundColor: C.yellow,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    onPressed: () => _showSetFinalFareDialog(
+                      id,
+                      booking,
+                      defaultRefFare: standardFare > 0 ? standardFare : 5000,
+                    ),
+                    child: const Text('Set Final Fare', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 11.5)),
                   ),
                 ],
               ),
@@ -2819,35 +2829,46 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     );
   }
 
-  void _showCounterOfferDialog(
+  void _showSetFinalFareDialog(
     String bookingId,
-    int offeredFare,
-    int originalFare, {
-    String? passengerUid,
-    String? fromCity,
-    String? toCity,
+    Map<String, dynamic> booking, {
+    required int defaultRefFare,
   }) {
-    final counterController = TextEditingController(text: '${((offeredFare + originalFare) / 2).round()}');
-    final noteController = TextEditingController(text: 'Admin counter offer');
+    final existingFare = (booking['fare'] as num?)?.toInt() ?? 0;
+    final fareCtrl = TextEditingController(text: '${existingFare > 0 ? existingFare : defaultRefFare}');
+    final noteCtrl = TextEditingController();
+    final fromCity = (booking['fromCity'] ?? 'Origin').toString();
+    final toCity = (booking['toCity'] ?? 'Destination').toString();
+    final passengerUid = (booking['customerId'] ?? booking['userId'])?.toString();
 
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Counter-Offer Fare', style: TextStyle(fontWeight: FontWeight.bold)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Confirm Booking & Final Fare', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Passenger offered PKR $offeredFare (Standard PKR $originalFare). Enter your counter-offer:'),
-            const SizedBox(height: 14),
+            Text('Route: $fromCity ➔ $toCity (${booking["vehicleType"] ?? "Vehicle"})'),
+            const SizedBox(height: 12),
             TextField(
-              controller: counterController,
+              controller: fareCtrl,
               keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Counter Fare (PKR)', border: OutlineInputBorder(), prefixIcon: Icon(Icons.attach_money)),
+              decoration: const InputDecoration(
+                labelText: 'Final Amount (PKR)',
+                border: OutlineInputBorder(),
+                prefixIcon: Icon(Icons.attach_money),
+              ),
             ),
             const SizedBox(height: 10),
             TextField(
-              controller: noteController,
-              decoration: const InputDecoration(labelText: 'Message to passenger', border: OutlineInputBorder()),
+              controller: noteCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Note to Passenger (Optional)',
+                hintText: 'e.g. Confirmed with AC sedan pickup',
+                border: OutlineInputBorder(),
+              ),
             ),
           ],
         ),
@@ -2856,58 +2877,34 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: C.black, foregroundColor: C.yellow),
             onPressed: () async {
-              final val = int.tryParse(counterController.text.trim());
-              if (val != null && val > 0) {
-                Navigator.pop(ctx);
-                await _rideService.adminCounterNegotiatedPrice(bookingId, val, adminMessage: noteController.text.trim());
-                if (passengerUid != null && passengerUid.isNotEmpty) {
-                  await NotificationService().notifyPassengerCounterOffer(
-                    passengerUid: passengerUid,
-                    counterFare: val,
-                    fromCity: fromCity ?? 'Origin',
-                    toCity: toCity ?? 'Destination',
-                    bookingId: bookingId,
-                    adminMessage: noteController.text.trim(),
-                  );
-                }
-                if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Counter offer of PKR $val sent to passenger.')));
+              final finalVal = int.tryParse(fareCtrl.text.trim());
+              if (finalVal == null || finalVal <= 0) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Enter a valid amount in PKR.')));
+                return;
+              }
+              Navigator.pop(ctx);
+              await _rideService.adminSetIntercityFinalFare(
+                bookingId: bookingId,
+                finalFare: finalVal,
+                adminNote: noteCtrl.text.trim(),
+              );
+              if (passengerUid != null && passengerUid.isNotEmpty) {
+                await NotificationService().notifyPassengerFareConfirmed(
+                  passengerUid: passengerUid,
+                  fromCity: fromCity,
+                  toCity: toCity,
+                  finalFare: finalVal,
+                  bookingId: bookingId,
+                  adminNote: noteCtrl.text.trim(),
+                );
+              }
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Final fare PKR $finalVal confirmed & passenger notified!'), backgroundColor: Colors.green),
+                );
               }
             },
-            child: const Text('Send Counter Offer'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showRejectOfferDialog(String bookingId) {
-    final reasonController = TextEditingController(text: 'Offered price is too low for this route.');
-
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Reject Price Offer', style: TextStyle(fontWeight: FontWeight.bold)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('The passenger will be informed and can re-submit an offer or proceed with the standard fare.'),
-            const SizedBox(height: 14),
-            TextField(
-              controller: reasonController,
-              decoration: const InputDecoration(labelText: 'Reason / Message', border: OutlineInputBorder()),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
-            onPressed: () async {
-              Navigator.pop(ctx);
-              await _rideService.adminRejectNegotiatedPrice(bookingId, adminMessage: reasonController.text.trim());
-              if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Offer rejected and passenger notified.')));
-            },
-            child: const Text('Confirm Reject'),
+            child: const Text('Confirm Fare', style: TextStyle(fontWeight: FontWeight.bold)),
           ),
         ],
       ),
@@ -3163,9 +3160,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
           StreamBuilder<Map<String, dynamic>>(
             stream: _rideService.streamLocalPricing(),
             builder: (context, snapshot) {
-              final pricing = snapshot.data ?? {'baseFare': 150.0, 'perKmRate': 40.0, 'commissionPercent': 15.0};
-              final baseFare = (pricing['baseFare'] as num?)?.toDouble() ?? 150.0;
-              final perKm = (pricing['perKmRate'] as num?)?.toDouble() ?? 40.0;
+              final pricing = snapshot.data ?? {'commissionPercent': 15.0, 'vehicleRates': VehicleCatalog.defaultVehicleRatesMap()};
               final comm = (pricing['commissionPercent'] as num?)?.toDouble() ?? 15.0;
 
               return Container(
@@ -3187,12 +3182,12 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                           child: const Icon(Icons.calculate, color: C.black, size: 22),
                         ),
                         const SizedBox(width: 10),
-                        const Expanded(
+                        Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('Local Ride Live Calculation Rates', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
-                              Text('Formula: Fare = Base Fare + (Distance in km × Per Km Rate)', style: TextStyle(fontSize: 11, color: Colors.grey)),
+                              const Text('Local Ride Per-Vehicle Pricing', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                              Text('Platform Fee: ${comm.toStringAsFixed(0)}% • Fare = Base + (km × Per Km Rate)', style: const TextStyle(fontSize: 11, color: Colors.grey)),
                             ],
                           ),
                         ),
@@ -3200,40 +3195,51 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                           icon: const Icon(Icons.edit, size: 14),
                           label: const Text('Edit Rates', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                           style: ElevatedButton.styleFrom(backgroundColor: C.black, foregroundColor: C.yellow),
-                          onPressed: () => _showEditLocalPricingDialog(baseFare, perKm, comm),
+                          onPressed: () => _showEditLocalPricingDialog(pricing),
                         ),
                       ],
                     ),
-                    const Divider(height: 24),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _buildMetricMini(
-                            'Base Starting Fare',
-                            'PKR ${baseFare.toStringAsFixed(0)}',
-                            Icons.flag,
-                            Colors.blue.shade700,
+                    const Divider(height: 20),
+                    ListView.separated(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      itemCount: VehicleCatalog.localVehicles.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (context, i) {
+                        final v = VehicleCatalog.localVehicles[i];
+                        final vBase = VehicleCatalog.getBaseFare(v.key, pricing);
+                        final vPerKm = VehicleCatalog.getPerKmRate(v.key, pricing);
+                        return Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.grey.shade200),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _buildMetricMini(
-                            'Per-Kilometer Rate',
-                            'PKR ${perKm.toStringAsFixed(0)} / km',
-                            Icons.speed,
-                            Colors.green.shade700,
+                          child: Row(
+                            children: [
+                              Image.asset(
+                                v.imageAsset,
+                                width: 32,
+                                height: 32,
+                                fit: BoxFit.contain,
+                                errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, size: 22),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  v.displayName,
+                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                                ),
+                              ),
+                              Text(
+                                'Base PKR ${vBase.toStringAsFixed(0)} + ${vPerKm.toStringAsFixed(0)}/km',
+                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12, color: Color(0xFF166534)),
+                              ),
+                            ],
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: _buildMetricMini(
-                            'Platform Fee',
-                            '${comm.toStringAsFixed(0)}%',
-                            Icons.percent,
-                            Colors.orange.shade800,
-                          ),
-                        ),
-                      ],
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -3910,10 +3916,19 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     );
   }
 
-  void _showEditLocalPricingDialog(double currentBase, double currentPerKm, double currentComm) {
-    final baseController = TextEditingController(text: currentBase.toStringAsFixed(0));
-    final perKmController = TextEditingController(text: currentPerKm.toStringAsFixed(0));
+  void _showEditLocalPricingDialog(Map<String, dynamic> currentPricing) {
+    final currentComm = (currentPricing['commissionPercent'] as num?)?.toDouble() ?? 15.0;
     final commController = TextEditingController(text: currentComm.toStringAsFixed(0));
+    final Map<String, TextEditingController> baseControllers = {};
+    final Map<String, TextEditingController> perKmControllers = {};
+    for (final v in VehicleCatalog.localVehicles) {
+      baseControllers[v.key] = TextEditingController(
+        text: VehicleCatalog.getBaseFare(v.key, currentPricing).toStringAsFixed(0),
+      );
+      perKmControllers[v.key] = TextEditingController(
+        text: VehicleCatalog.getPerKmRate(v.key, currentPricing).toStringAsFixed(0),
+      );
+    }
 
     showDialog(
       context: context,
@@ -3923,55 +3938,78 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
           children: [
             Icon(Icons.edit_road, color: C.black),
             SizedBox(width: 8),
-            Text('Local GPS Ride Pricing', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
+            Expanded(child: Text('Per-Vehicle Local Pricing', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17))),
           ],
         ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Update real-time live map calculations for in-city passenger ride requests:',
-                style: TextStyle(fontSize: 12, color: Colors.black54),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: baseController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Base Starting Fare (PKR)',
-                  hintText: 'e.g. 150',
-                  prefixIcon: Icon(Icons.flag, color: Colors.blue),
-                  border: OutlineInputBorder(),
-                  helperText: 'Fixed starting charge per trip',
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Configure base fare and per-km rate for each vehicle type:',
+                  style: TextStyle(fontSize: 12, color: Colors.black54),
                 ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: perKmController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Per-Kilometer Rate (PKR / km)',
-                  hintText: 'e.g. 40',
-                  prefixIcon: Icon(Icons.speed, color: Colors.green),
-                  border: OutlineInputBorder(),
-                  helperText: 'Added for each kilometer travelled',
+                const SizedBox(height: 12),
+                TextField(
+                  controller: commController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Platform Fee (%)',
+                    prefixIcon: Icon(Icons.percent, color: Colors.orange),
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: commController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Platform Fee (%)',
-                  hintText: 'e.g. 15',
-                  prefixIcon: Icon(Icons.percent, color: Colors.orange),
-                  border: OutlineInputBorder(),
-                  helperText: 'Default platform commission on rides',
-                ),
-              ),
-            ],
+                const SizedBox(height: 14),
+                for (final v in VehicleCatalog.localVehicles) ...[
+                  Row(
+                    children: [
+                      Image.asset(
+                        v.imageAsset,
+                        width: 24,
+                        height: 24,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, size: 18),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(v.displayName, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5)),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: baseControllers[v.key],
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Base (PKR)',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: perKmControllers[v.key],
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: 'Per Km (PKR)',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
+              ],
+            ),
           ),
         ),
         actions: [
@@ -3979,26 +4017,30 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: C.black, foregroundColor: C.yellow),
             onPressed: () async {
-              final newBase = double.tryParse(baseController.text.trim()) ?? currentBase;
-              final newPerKm = double.tryParse(perKmController.text.trim()) ?? currentPerKm;
               final newComm = double.tryParse(commController.text.trim()) ?? currentComm;
+              final Map<String, Map<String, double>> rates = {};
+              for (final v in VehicleCatalog.localVehicles) {
+                rates[v.key] = {
+                  'baseFare': double.tryParse(baseControllers[v.key]!.text.trim()) ?? v.defaultBaseFare,
+                  'perKmRate': double.tryParse(perKmControllers[v.key]!.text.trim()) ?? v.defaultPerKmRate,
+                };
+              }
 
               Navigator.pop(ctx);
               await _rideService.updateLocalPricing(
-                baseFare: newBase,
-                perKmRate: newPerKm,
                 commissionPercent: newComm,
+                vehicleRates: rates,
               );
               if (mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
-                    content: Text('✅ Local pricing updated: Base PKR ${newBase.toStringAsFixed(0)} + PKR ${newPerKm.toStringAsFixed(0)}/km!'),
+                    content: const Text('✅ Per-vehicle local pricing saved!'),
                     backgroundColor: Colors.green.shade800,
                   ),
                 );
               }
             },
-            child: const Text('Save Pricing', style: TextStyle(fontWeight: FontWeight.bold)),
+            child: const Text('Save All Rates', style: TextStyle(fontWeight: FontWeight.bold)),
           ),
         ],
       ),
@@ -4252,12 +4294,50 @@ class AssignDriverModal extends StatefulWidget {
   State<AssignDriverModal> createState() => _AssignDriverModalState();
 }
 
+class _DriverAssignStatus {
+  final bool isOnline;
+  final bool isBusyLocal;
+  final bool isBusyIntercity;
+  final bool isBusy;
+  final bool isAvailableForScheduled;
+  final bool canSelect;
+  final bool isOutOfCity;
+  final LatLng? location;
+  final String cityLabel;
+  final String lastAddress;
+  final String agoText;
+  final double? distKmFromOrigin;
+  final String busyText;
+
+  const _DriverAssignStatus({
+    required this.isOnline,
+    required this.isBusyLocal,
+    required this.isBusyIntercity,
+    required this.isBusy,
+    required this.isAvailableForScheduled,
+    required this.canSelect,
+    required this.isOutOfCity,
+    required this.location,
+    required this.cityLabel,
+    required this.lastAddress,
+    required this.agoText,
+    required this.distKmFromOrigin,
+    required this.busyText,
+  });
+}
+
 class _AssignDriverModalState extends State<AssignDriverModal> {
   final RideService _rideService = RideService();
   final TextEditingController _driverNameController = TextEditingController();
   final TextEditingController _driverPhoneController = TextEditingController();
   final TextEditingController _fareController = TextEditingController();
   final TextEditingController _driverSearchController = TextEditingController();
+
+  late final Stream<List<Map<String, dynamic>>> _bookingsStream;
+  late final Stream<List<OnlineRiderInfo>> _onlineRidersStream;
+  late final Stream<List<RideModel>> _allRidesStream;
+  late final Stream<List<Map<String, dynamic>>> _ridersStream;
+
   String? _selectedRiderUid;
   bool _saving = false;
   String _selectedVehicleFilter = 'all';
@@ -4265,28 +4345,126 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
 
   bool _matchesVehicle(String? vehicleType, String filterKey) {
     if (filterKey == 'all') return true;
-    final v = (vehicleType ?? 'Bike').trim().toLowerCase();
-    if (filterKey == 'bike') {
-      return v.contains('bike') || v.contains('motor') || v.contains('scooter') || v.isEmpty;
-    }
-    if (filterKey == 'car') {
-      return v.contains('car') || v.contains('taxi') || v.contains('sedan') || v.contains('cab');
-    }
-    if (filterKey == 'auto') {
-      return v.contains('auto') || v.contains('rickshaw');
-    }
-    return true;
+    return VehicleCatalog.normalizeKey(vehicleType) == filterKey;
   }
 
-  IconData _getDriverVehicleIcon(String? vehicleType) {
-    final v = (vehicleType ?? '').trim().toLowerCase();
-    if (v.contains('car') || v.contains('taxi') || v.contains('sedan') || v.contains('cab')) {
-      return Icons.directions_car;
+  String _formatDriverAgo(dynamic ts) {
+    if (ts is! Timestamp) return 'No GPS';
+    final diff = DateTime.now().difference(ts.toDate());
+    if (diff.inSeconds < 60) return 'Just now';
+    if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
+    if (diff.inHours < 24) return '${diff.inHours}h ago';
+    return '${diff.inDays}d ago';
+  }
+
+  LatLng? _resolveOriginCoords() {
+    final pLat = widget.booking['pickupLat'];
+    final pLng = widget.booking['pickupLng'];
+    if (pLat is num && pLng is num) {
+      return LatLng(pLat.toDouble(), pLng.toDouble());
     }
-    if (v.contains('auto') || v.contains('rickshaw')) {
-      return Icons.electric_rickshaw;
+    final fromCity = (widget.booking['fromCity'] ?? '').toString().trim().toLowerCase();
+    if (fromCity.isEmpty) return null;
+    for (final entry in RideService.knownCities.entries) {
+      final k = entry.key.toLowerCase();
+      if (fromCity == k || fromCity.contains(k) || k.contains(fromCity)) {
+        return entry.value;
+      }
     }
-    return Icons.two_wheeler;
+    return null;
+  }
+
+  _DriverAssignStatus _evaluateDriverStatus(
+    Map<String, dynamic> d,
+    Map<String, OnlineRiderInfo> onlineMap,
+    Map<String, RideModel> activeLocalRides,
+    Map<String, List<Map<String, dynamic>>> driverActiveTrips,
+    LatLng? originCoords,
+  ) {
+    final uid = (d['uid'] as String?) ?? '';
+    final onlineInfo = onlineMap[uid];
+    final bool isOnline = onlineInfo != null;
+    final bool isAvailableForScheduled = d['isAvailableForScheduled'] ?? true;
+
+    final localRide = activeLocalRides[uid];
+    final activeTrips = driverActiveTrips[uid] ?? [];
+    final bool isBusyLocal = localRide != null;
+    final bool isBusyIntercity = activeTrips.isNotEmpty;
+    final bool isBusy = isBusyLocal || isBusyIntercity;
+    final bool canSelect = !isBusy && isAvailableForScheduled;
+
+    String busyText = '';
+    if (isBusyLocal) {
+      busyText = 'ON LOCAL RIDE (${localRide.status.toUpperCase()})';
+    } else if (isBusyIntercity) {
+      final first = activeTrips.first;
+      busyText = 'SCHEDULED: ${first["fromCity"] ?? "City"} ➔ ${first["toCity"] ?? "City"}';
+    }
+
+    LatLng? driverLoc = onlineInfo?.location;
+    if (driverLoc == null && d['lastLat'] is num && d['lastLng'] is num) {
+      driverLoc = LatLng((d['lastLat'] as num).toDouble(), (d['lastLng'] as num).toDouble());
+    }
+
+    String cityLabel = (d['lastCity'] as String?)?.trim() ?? '';
+    if (cityLabel.isEmpty && driverLoc != null) {
+      cityLabel = RideService.inferNearestCityName(driverLoc);
+    }
+    if (cityLabel.isEmpty) {
+      cityLabel = 'Location Unknown';
+    }
+
+    final String lastAddress = (d['lastAddress'] as String?)?.trim() ?? '';
+    final String agoText = isOnline ? 'Live now' : _formatDriverAgo(d['lastLocationUpdatedAt']);
+
+    double? distKm;
+    if (driverLoc != null && originCoords != null) {
+      distKm = LocationService.getDistanceBetween(driverLoc, originCoords) / 1000.0;
+    }
+    final bool isOutOfCity = distKm != null && distKm > 35.0;
+
+    return _DriverAssignStatus(
+      isOnline: isOnline,
+      isBusyLocal: isBusyLocal,
+      isBusyIntercity: isBusyIntercity,
+      isBusy: isBusy,
+      isAvailableForScheduled: isAvailableForScheduled,
+      canSelect: canSelect,
+      isOutOfCity: isOutOfCity,
+      location: driverLoc,
+      cityLabel: cityLabel,
+      lastAddress: lastAddress,
+      agoText: agoText,
+      distKmFromOrigin: distKm,
+      busyText: busyText,
+    );
+  }
+
+  List<Map<String, dynamic>> _sortDriversForBooking(
+    List<Map<String, dynamic>> list,
+    Map<String, _DriverAssignStatus> statusMap,
+  ) {
+    final sorted = List<Map<String, dynamic>>.from(list);
+    sorted.sort((a, b) {
+      final sA = statusMap[a['uid']];
+      final sB = statusMap[b['uid']];
+      int rank(_DriverAssignStatus? s) {
+        if (s == null) return 99;
+        if (s.canSelect && !s.isOutOfCity && s.isOnline) return 0;
+        if (s.canSelect && !s.isOutOfCity) return 1;
+        if (s.canSelect && s.isOnline) return 2;
+        if (s.canSelect) return 3;
+        if (!s.isBusy) return 4;
+        return 5;
+      }
+
+      final rCmp = rank(sA).compareTo(rank(sB));
+      if (rCmp != 0) return rCmp;
+      final dA = sA?.distKmFromOrigin ?? 99999.0;
+      final dB = sB?.distKmFromOrigin ?? 99999.0;
+      return dA.compareTo(dB);
+    });
+    return sorted;
   }
 
   String _safeDriverName(Map<String, dynamic> driver) {
@@ -4314,27 +4492,23 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
 
   Widget _buildDriverTile(
     Map<String, dynamic> d,
-    Map<String, List<Map<String, dynamic>>> driverActiveTrips, {
+    Map<String, _DriverAssignStatus> statusMap, {
     VoidCallback? onSelected,
   }) {
     final uid = d['uid'] as String? ?? '';
-    final bool isAvailableForScheduled = d['isAvailableForScheduled'] ?? true;
-    final activeTrips = driverActiveTrips[uid] ?? [];
-    final bool isBusy = activeTrips.isNotEmpty;
-    final bool canSelect = !isBusy && isAvailableForScheduled;
+    final status = statusMap[uid];
+    final bool canSelect = status?.canSelect ?? true;
+    final bool isBusy = status?.isBusy ?? false;
     final bool isSelected = _selectedRiderUid == uid;
-
-    final activeTrip = isBusy ? activeTrips.first : null;
-    final String routeInfo = isBusy
-        ? '${activeTrip!["fromCity"] ?? "City"} ➔ ${activeTrip["toCity"] ?? "City"}'
-        : '';
 
     final dVehicle = (d['vehicleType'] as String?) ?? 'Bike';
     final dModel = (d['vehicleModel'] as String?) ?? 'Vehicle';
     final dPlate = (d['plateNumber'] as String?) ?? '';
     final dPhone = (d['phone'] as String?) ?? 'No Phone';
-    final vIcon = _getDriverVehicleIcon(dVehicle);
+    final vInfo = VehicleCatalog.byKey(dVehicle);
     final driverName = _safeDriverName(d);
+
+    final String originCity = (widget.booking['fromCity'] ?? 'Origin').toString();
 
     return InkWell(
       onTap: () {
@@ -4344,7 +4518,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
         } else if (isBusy) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('$driverName is already busy with trip: $routeInfo'),
+              content: Text('$driverName is busy (${status?.busyText})'),
               backgroundColor: Colors.red.shade700,
             ),
           );
@@ -4369,19 +4543,31 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
           border: Border.all(
             color: isSelected
                 ? const Color(0xFFF59E0B)
-                : (canSelect ? Colors.grey.shade300 : Colors.grey.shade200),
+                : (status?.isOutOfCity == true && canSelect
+                    ? Colors.amber.shade300
+                    : (canSelect ? Colors.grey.shade300 : Colors.grey.shade200)),
             width: isSelected ? 1.5 : 1,
           ),
         ),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            CircleAvatar(
-              radius: 19,
-              backgroundColor: canSelect ? C.black : Colors.grey.shade300,
-              child: Icon(
-                vIcon,
-                color: canSelect ? const Color(0xFFFFCC00) : Colors.grey.shade600,
-                size: 19,
+            Container(
+              width: 40,
+              height: 40,
+              padding: const EdgeInsets.all(5),
+              decoration: BoxDecoration(
+                color: canSelect ? const Color(0xFFF3F4F6) : Colors.grey.shade200,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Image.asset(
+                vInfo.imageAsset,
+                fit: BoxFit.contain,
+                errorBuilder: (_, __, ___) => Icon(
+                  vInfo.fallbackIcon,
+                  color: canSelect ? C.black : Colors.grey.shade600,
+                  size: 20,
+                ),
               ),
             ),
             const SizedBox(width: 10),
@@ -4402,8 +4588,24 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: (status?.isOnline == true) ? const Color(0xFFDCFCE7) : Colors.grey.shade200,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          (status?.isOnline == true) ? 'ONLINE' : 'OFFLINE',
+                          style: TextStyle(
+                            color: (status?.isOnline == true) ? const Color(0xFF166534) : Colors.grey.shade700,
+                            fontSize: 8.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
                       if (isSelected) ...[
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 5),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                           decoration: BoxDecoration(
@@ -4429,13 +4631,71 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
-                          '$dVehicle: $dModel${dPlate.isNotEmpty ? " ($dPlate)" : ""}',
+                          '${vInfo.shortName}: $dModel${dPlate.isNotEmpty ? " ($dPlate)" : ""}',
                           style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
                     ],
                   ),
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.location_on,
+                        size: 12,
+                        color: (status?.isOutOfCity == true) ? Colors.amber.shade800 : Colors.blue.shade700,
+                      ),
+                      const SizedBox(width: 3),
+                      Expanded(
+                        child: Text(
+                          status != null
+                              ? '${status.cityLabel}${status.distKmFromOrigin != null ? " (${status.distKmFromOrigin!.toStringAsFixed(0)} km from $originCity)" : ""} • ${status.agoText}'
+                              : 'GPS location pending',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: (status?.isOutOfCity == true) ? Colors.amber.shade900 : Colors.black87,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (status?.location != null)
+                        GestureDetector(
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => AdminFleetMapScreen(focusDriverUid: uid)),
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.blue.shade50,
+                              borderRadius: BorderRadius.circular(5),
+                              border: Border.all(color: Colors.blue.shade200),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.map_outlined, size: 11, color: Colors.blue.shade800),
+                                const SizedBox(width: 3),
+                                Text('Map', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: Colors.blue.shade800)),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (status != null && status.lastAddress.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      status.lastAddress,
+                      style: TextStyle(fontSize: 10, color: Colors.grey.shade600),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
                   if (isBusy) ...[
                     const SizedBox(height: 4),
                     Container(
@@ -4452,7 +4712,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                           const SizedBox(width: 4),
                           Flexible(
                             child: Text(
-                              'BUSY: $routeInfo',
+                              status?.busyText ?? 'BUSY',
                               style: TextStyle(color: Colors.red.shade800, fontSize: 10, fontWeight: FontWeight.bold),
                               overflow: TextOverflow.ellipsis,
                             ),
@@ -4460,7 +4720,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                         ],
                       ),
                     ),
-                  ] else if (!isAvailableForScheduled) ...[
+                  ] else if (status != null && !status.isAvailableForScheduled) ...[
                     const SizedBox(height: 4),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -4481,31 +4741,85 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                         ],
                       ),
                     ),
+                  ] else if (status?.isOutOfCity == true) ...[
+                    const SizedBox(height: 4),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: Colors.amber.shade50,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: Colors.amber.shade300),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.warning_amber_rounded, size: 12, color: Colors.amber.shade900),
+                          const SizedBox(width: 4),
+                          Text(
+                            'OUT OF CITY (${status!.distKmFromOrigin!.toStringAsFixed(0)} km away)',
+                            style: TextStyle(color: Colors.amber.shade900, fontSize: 10, fontWeight: FontWeight.bold),
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
                 ],
               ),
             ),
             const SizedBox(width: 6),
-            if (canSelect)
-              Icon(
-                isSelected ? Icons.check_circle : Icons.radio_button_unchecked,
-                color: isSelected ? const Color(0xFF10B981) : Colors.grey.shade400,
-                size: 20,
-              )
-            else
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade200,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Text(
-                  'Unavailable',
-                  style: TextStyle(color: Colors.grey.shade600, fontSize: 9.5, fontWeight: FontWeight.bold),
-                ),
-              ),
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: canSelect
+                  ? Icon(
+                      isSelected ? Icons.check_circle : Icons.radio_button_unchecked,
+                      color: isSelected ? const Color(0xFF10B981) : Colors.grey.shade400,
+                      size: 20,
+                    )
+                  : Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade200,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        'Busy',
+                        style: TextStyle(color: Colors.grey.shade700, fontSize: 9.5, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+            ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildVehicleFilterStrip(
+    List<Map<String, dynamic>> approved, {
+    void Function(void Function())? setExtraState,
+  }) {
+    void selectFilter(String key) {
+      setExtraState?.call(() => _selectedVehicleFilter = key);
+      setState(() => _selectedVehicleFilter = key);
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: [
+          _buildModalVehicleChip('All (${approved.length})', 'all', Icons.commute, onSelected: () => selectFilter('all')),
+          ...VehicleCatalog.allVehicles.map((v) {
+            final count = approved.where((d) => _matchesVehicle(d['vehicleType'] as String?, v.key)).length;
+            return Padding(
+              padding: const EdgeInsets.only(left: 6),
+              child: _buildModalVehicleChip(
+                '${v.shortName} ($count)',
+                v.key,
+                v.fallbackIcon,
+                onSelected: () => selectFilter(v.key),
+              ),
+            );
+          }),
+        ],
       ),
     );
   }
@@ -4513,7 +4827,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
   void _openDriverPicker(
     BuildContext context,
     List<Map<String, dynamic>> allApproved,
-    Map<String, List<Map<String, dynamic>>> driverActiveTrips,
+    Map<String, _DriverAssignStatus> statusMap,
   ) {
     showModalBottomSheet(
       context: context,
@@ -4522,35 +4836,37 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
       builder: (modalCtx) {
         return StatefulBuilder(
           builder: (context, setPickerState) {
-            final carCount = allApproved.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'car')).length;
-            final bikeCount = allApproved.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'bike')).length;
-            final autoCount = allApproved.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'auto')).length;
+            final vehicleFiltered = allApproved
+                .where((d) => _matchesVehicle(d['vehicleType'] as String?, _selectedVehicleFilter))
+                .toList();
 
-            final vehicleFiltered = allApproved.where((d) => _matchesVehicle(d['vehicleType'] as String?, _selectedVehicleFilter)).toList();
-
-            final searched = vehicleFiltered.where((d) {
-              if (_driverSearchQuery.isEmpty) return true;
-              final rawName = (d['name'] ?? '').toString().toLowerCase();
-              final phone = (d['phone'] ?? '').toString().toLowerCase();
-              final vType = (d['vehicleType'] ?? '').toString().toLowerCase();
-              final vModel = (d['vehicleModel'] ?? '').toString().toLowerCase();
-              final plate = (d['plateNumber'] ?? '').toString().toLowerCase();
-              return rawName.contains(_driverSearchQuery) ||
-                  phone.contains(_driverSearchQuery) ||
-                  vType.contains(_driverSearchQuery) ||
-                  vModel.contains(_driverSearchQuery) ||
-                  plate.contains(_driverSearchQuery);
-            }).toList();
+            final searched = _sortDriversForBooking(
+              vehicleFiltered.where((d) {
+                if (_driverSearchQuery.isEmpty) return true;
+                final rawName = (d['name'] ?? '').toString().toLowerCase();
+                final phone = (d['phone'] ?? '').toString().toLowerCase();
+                final vType = (d['vehicleType'] ?? '').toString().toLowerCase();
+                final vModel = (d['vehicleModel'] ?? '').toString().toLowerCase();
+                final plate = (d['plateNumber'] ?? '').toString().toLowerCase();
+                final city = (d['lastCity'] ?? '').toString().toLowerCase();
+                return rawName.contains(_driverSearchQuery) ||
+                    phone.contains(_driverSearchQuery) ||
+                    vType.contains(_driverSearchQuery) ||
+                    vModel.contains(_driverSearchQuery) ||
+                    plate.contains(_driverSearchQuery) ||
+                    city.contains(_driverSearchQuery);
+              }).toList(),
+              statusMap,
+            );
 
             return Container(
-              height: MediaQuery.of(context).size.height * 0.78,
+              height: MediaQuery.of(context).size.height * 0.80,
               decoration: const BoxDecoration(
                 color: Colors.white,
                 borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
               ),
               child: Column(
                 children: [
-                  // Drag handle
                   Center(
                     child: Container(
                       margin: const EdgeInsets.only(top: 10, bottom: 6),
@@ -4559,8 +4875,6 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                       decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)),
                     ),
                   ),
-
-                  // Header
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                     child: Row(
@@ -4588,15 +4902,13 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                     ),
                   ),
                   const Divider(height: 1),
-
-                  // Search Bar inside picker
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
                     child: TextField(
                       controller: _driverSearchController,
                       autofocus: false,
                       decoration: InputDecoration(
-                        hintText: 'Search by driver name, phone, or vehicle...',
+                        hintText: 'Search by name, phone, city, or vehicle...',
                         hintStyle: TextStyle(fontSize: 12.5, color: Colors.grey.shade500),
                         prefixIcon: const Icon(Icons.search, size: 20, color: Colors.black54),
                         suffixIcon: _driverSearchQuery.isNotEmpty
@@ -4620,62 +4932,11 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                       },
                     ),
                   ),
-
-                  // Vehicle Type Filter Chips inside picker
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
+                  Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                    child: Row(
-                      children: [
-                        ChoiceChip(
-                          avatar: Icon(Icons.commute, size: 14, color: _selectedVehicleFilter == 'all' ? C.black : Colors.black54),
-                          label: Text('All (${allApproved.length})'),
-                          selected: _selectedVehicleFilter == 'all',
-                          selectedColor: C.yellow,
-                          onSelected: (_) {
-                            setPickerState(() => _selectedVehicleFilter = 'all');
-                            setState(() => _selectedVehicleFilter = 'all');
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        ChoiceChip(
-                          avatar: Icon(Icons.directions_car, size: 14, color: _selectedVehicleFilter == 'car' ? C.black : Colors.black54),
-                          label: Text('Cars ($carCount)'),
-                          selected: _selectedVehicleFilter == 'car',
-                          selectedColor: C.yellow,
-                          onSelected: (_) {
-                            setPickerState(() => _selectedVehicleFilter = 'car');
-                            setState(() => _selectedVehicleFilter = 'car');
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        ChoiceChip(
-                          avatar: Icon(Icons.two_wheeler, size: 14, color: _selectedVehicleFilter == 'bike' ? C.black : Colors.black54),
-                          label: Text('Bikes ($bikeCount)'),
-                          selected: _selectedVehicleFilter == 'bike',
-                          selectedColor: C.yellow,
-                          onSelected: (_) {
-                            setPickerState(() => _selectedVehicleFilter = 'bike');
-                            setState(() => _selectedVehicleFilter = 'bike');
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        ChoiceChip(
-                          avatar: Icon(Icons.electric_rickshaw, size: 14, color: _selectedVehicleFilter == 'auto' ? C.black : Colors.black54),
-                          label: Text('Auto ($autoCount)'),
-                          selected: _selectedVehicleFilter == 'auto',
-                          selectedColor: C.yellow,
-                          onSelected: (_) {
-                            setPickerState(() => _selectedVehicleFilter = 'auto');
-                            setState(() => _selectedVehicleFilter = 'auto');
-                          },
-                        ),
-                      ],
-                    ),
+                    child: _buildVehicleFilterStrip(allApproved, setExtraState: setPickerState),
                   ),
                   const Divider(height: 12),
-
-                  // Driver List
                   Expanded(
                     child: searched.isEmpty
                         ? Center(
@@ -4687,7 +4948,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                                 Text(
                                   _driverSearchQuery.isNotEmpty
                                       ? 'No drivers match "$_driverSearchQuery"'
-                                      : 'No approved drivers with ${_selectedVehicleFilter.toUpperCase()}',
+                                      : 'No approved drivers with $_selectedVehicleFilter',
                                   style: TextStyle(color: Colors.grey.shade700, fontWeight: FontWeight.bold),
                                 ),
                               ],
@@ -4700,7 +4961,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                             itemBuilder: (context, idx) {
                               return _buildDriverTile(
                                 searched[idx],
-                                driverActiveTrips,
+                                statusMap,
                                 onSelected: () => Navigator.pop(modalCtx),
                               );
                             },
@@ -4715,7 +4976,12 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
     );
   }
 
-  Widget _buildModalVehicleChip(String label, String key, IconData icon) {
+  Widget _buildModalVehicleChip(
+    String label,
+    String key,
+    IconData icon, {
+    VoidCallback? onSelected,
+  }) {
     final isSelected = _selectedVehicleFilter == key;
     return ChoiceChip(
       avatar: Icon(icon, size: 14, color: isSelected ? C.black : Colors.black54),
@@ -4730,28 +4996,37 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
       selected: isSelected,
       selectedColor: C.yellow,
       backgroundColor: C.grey,
-      onSelected: (_) => setState(() => _selectedVehicleFilter = key),
+      onSelected: (_) {
+        if (onSelected != null) {
+          onSelected();
+        } else {
+          setState(() => _selectedVehicleFilter = key);
+        }
+      },
     );
   }
 
   @override
   void initState() {
     super.initState();
+    _bookingsStream = _rideService.streamAllIntercityBookings();
+    _onlineRidersStream = _rideService.streamOnlineRiderDetails();
+    _allRidesStream = _rideService.streamAllRides();
+    _ridersStream = _rideService.streamUsers(role: 'rider');
+
     _selectedRiderUid = widget.booking['riderId'];
     _driverNameController.text = widget.booking['riderName'] ?? '';
     _driverPhoneController.text = widget.booking['riderPhone'] ?? '';
-    _fareController.text = '${widget.booking["fare"] ?? 6000}';
 
-    // Auto-detect passenger's requested vehicle type for smart initial selection
-    final bookedVehicle = ((widget.booking['vehicleType'] ?? widget.booking['vehicle'] ?? '') as String).toLowerCase();
-    if (bookedVehicle.contains('car') || bookedVehicle.contains('sedan') || bookedVehicle.contains('taxi') || bookedVehicle.contains('alto')) {
-      _selectedVehicleFilter = 'car';
-    } else if (bookedVehicle.contains('bike') || bookedVehicle.contains('scooter') || bookedVehicle.contains('motor')) {
-      _selectedVehicleFilter = 'bike';
-    } else if (bookedVehicle.contains('auto') || bookedVehicle.contains('rickshaw')) {
-      _selectedVehicleFilter = 'auto';
-    } else {
+    final existingFare = (widget.booking['fare'] as num?)?.toInt() ?? 0;
+    final standardFare = (widget.booking['standardFare'] as num?)?.toInt() ?? 5000;
+    _fareController.text = existingFare > 0 ? '$existingFare' : '$standardFare';
+
+    final bookedVehicle = (widget.booking['vehicleType'] ?? widget.booking['vehicle'] ?? '').toString().trim();
+    if (bookedVehicle.isEmpty) {
       _selectedVehicleFilter = 'all';
+    } else {
+      _selectedVehicleFilter = VehicleCatalog.normalizeKey(bookedVehicle);
     }
   }
 
@@ -4768,7 +5043,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
     final clean = phone.replaceAll(RegExp(r'[^\d]'), '');
     final msg = 'Hello $driverName! You have been assigned an Intercity Trip on ShanGo.\n\n'
         '• Route: ${widget.booking["fromCity"]} ➔ ${widget.booking["toCity"]}\n'
-        '• Date & Time: ${widget.booking["departureDate"] ?? ""} ${widget.booking["departureTime"] ?? ""}\n'
+        '• Date & Time: ${widget.booking["scheduledDate"] ?? widget.booking["departureDate"] ?? ""} ${widget.booking["scheduledTime"] ?? widget.booking["departureTime"] ?? ""}\n'
         '• Passenger: ${widget.booking["customerName"] ?? "Passenger"} (${widget.booking["customerPhone"] ?? ""})\n'
         '• Pickup: ${widget.booking["pickupAddress"] ?? ""}\n'
         '• Dropoff: ${widget.booking["dropAddress"] ?? ""}\n'
@@ -4785,6 +5060,8 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
 
   @override
   Widget build(BuildContext context) {
+    final originCoords = _resolveOriginCoords();
+
     return Padding(
       padding: EdgeInsets.only(
         left: 20,
@@ -4799,15 +5076,16 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
           children: [
             const Text('Assign Approved Driver', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
             const SizedBox(height: 6),
-            Text('Link driver to trip: ${widget.booking["fromCity"]} ➔ ${widget.booking["toCity"]}', style: const TextStyle(color: Colors.black54, fontSize: 13)),
+            Text(
+              'Link driver to trip: ${widget.booking["fromCity"]} ➔ ${widget.booking["toCity"]}',
+              style: const TextStyle(color: Colors.black54, fontSize: 13),
+            ),
             const Divider(height: 18),
 
             StreamBuilder<List<Map<String, dynamic>>>(
-              stream: _rideService.streamAllIntercityBookings(),
+              stream: _bookingsStream,
               builder: (context, bookingsSnapshot) {
                 final allBookings = bookingsSnapshot.data ?? [];
-
-                // Map driver UID -> List of active scheduled bookings (not completed & not cancelled)
                 final Map<String, List<Map<String, dynamic>>> driverActiveTrips = {};
                 for (final b in allBookings) {
                   final rId = b['riderId'] as String?;
@@ -4823,325 +5101,92 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                   }
                 }
 
-                return StreamBuilder<List<Map<String, dynamic>>>(
-                  stream: _rideService.streamUsers(role: 'rider'),
-                  builder: (context, snapshot) {
-                    final approved = (snapshot.data ?? []).where((r) => r['isApproved'] == true && r['isSuspended'] != true).toList();
-                    if (approved.isEmpty) {
-                      return const Text('No approved drivers online yet. Enter details manually below.', style: TextStyle(fontSize: 12, color: Colors.black54));
-                    }
+                return StreamBuilder<List<OnlineRiderInfo>>(
+                  stream: _onlineRidersStream,
+                  builder: (context, onlineSnapshot) {
+                    final Map<String, OnlineRiderInfo> onlineMap = {
+                      for (final o in (onlineSnapshot.data ?? [])) o.uid: o,
+                    };
 
-                    final carCount = approved.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'car')).length;
-                    final bikeCount = approved.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'bike')).length;
-                    final autoCount = approved.where((d) => _matchesVehicle(d['vehicleType'] as String?, 'auto')).length;
+                    return StreamBuilder<List<RideModel>>(
+                      stream: _allRidesStream,
+                      builder: (context, ridesSnapshot) {
+                        final Map<String, RideModel> activeLocalRides = {};
+                        for (final r in (ridesSnapshot.data ?? [])) {
+                          if (r.riderId != null &&
+                              r.riderId!.isNotEmpty &&
+                              (r.status == 'accepted' || r.status == 'in_progress')) {
+                            activeLocalRides[r.riderId!] = r;
+                          }
+                        }
 
-                    final filteredApproved = approved.where((d) => _matchesVehicle(d['vehicleType'] as String?, _selectedVehicleFilter)).toList();
+                        return StreamBuilder<List<Map<String, dynamic>>>(
+                          stream: _ridersStream,
+                          builder: (context, snapshot) {
+                            final approved = (snapshot.data ?? [])
+                                .where((r) => r['isApproved'] == true && r['isSuspended'] != true)
+                                .toList();
+                            if (approved.isEmpty) {
+                              return const Text(
+                                'No approved drivers registered yet. Enter details manually below.',
+                                style: TextStyle(fontSize: 12, color: Colors.black54),
+                              );
+                            }
 
-                    // Currently selected driver object
-                    Map<String, dynamic>? selectedDriver;
-                    if (_selectedRiderUid != null) {
-                      final matches = approved.where((d) => d['uid'] == _selectedRiderUid);
-                      if (matches.isNotEmpty) {
-                        selectedDriver = matches.first;
-                      }
-                    }
-
-                    // Matching search results for inline quick selection
-                    final searchMatches = filteredApproved.where((d) {
-                      if (_driverSearchQuery.isEmpty) return true;
-                      final rawName = (d['name'] ?? '').toString().toLowerCase();
-                      final phone = (d['phone'] ?? '').toString().toLowerCase();
-                      final vType = (d['vehicleType'] ?? '').toString().toLowerCase();
-                      final vModel = (d['vehicleModel'] ?? '').toString().toLowerCase();
-                      final plate = (d['plateNumber'] ?? '').toString().toLowerCase();
-                      return rawName.contains(_driverSearchQuery) ||
-                          phone.contains(_driverSearchQuery) ||
-                          vType.contains(_driverSearchQuery) ||
-                          vModel.contains(_driverSearchQuery) ||
-                          plate.contains(_driverSearchQuery);
-                    }).toList();
-
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // 1. Vehicle Selection Row
-                        Row(
-                          children: [
-                            const Icon(Icons.tune, size: 16, color: Colors.black54),
-                            const SizedBox(width: 6),
-                            const Text('Filter By Vehicle Type:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                            if (widget.booking['vehicleType'] != null) ...[
-                              const SizedBox(width: 8),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: Colors.amber.shade100,
-                                  borderRadius: BorderRadius.circular(6),
-                                  border: Border.all(color: Colors.amber.shade300),
-                                ),
-                                child: Text(
-                                  'Req: ${widget.booking['vehicleType']}',
-                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.amber.shade900),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              _buildModalVehicleChip('All (${approved.length})', 'all', Icons.commute),
-                              const SizedBox(width: 6),
-                              _buildModalVehicleChip('Cars ($carCount)', 'car', Icons.directions_car),
-                              const SizedBox(width: 6),
-                              _buildModalVehicleChip('Bikes ($bikeCount)', 'bike', Icons.two_wheeler),
-                              const SizedBox(width: 6),
-                              _buildModalVehicleChip('Auto ($autoCount)', 'auto', Icons.electric_rickshaw),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-
-                        // 2. Search Section Header & Search Bar
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              'Search & Select Driver:',
-                              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                            ),
-                            if (selectedDriver != null)
-                              TextButton(
-                                style: TextButton.styleFrom(
-                                  padding: EdgeInsets.zero,
-                                  minimumSize: const Size(50, 24),
-                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                onPressed: () {
-                                  setState(() {
-                                    _selectedRiderUid = null;
-                                    _driverNameController.clear();
-                                    _driverPhoneController.clear();
-                                  });
-                                },
-                                child: const Text('Clear Selection', style: TextStyle(fontSize: 11.5, color: Colors.red)),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-
-                        // Search Input
-                        Container(
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: Colors.grey.shade300),
-                          ),
-                          child: TextField(
-                            controller: _driverSearchController,
-                            decoration: InputDecoration(
-                              hintText: 'Search driver by name, phone, or vehicle...',
-                              hintStyle: TextStyle(fontSize: 12.5, color: Colors.grey.shade500),
-                              prefixIcon: const Icon(Icons.search, size: 20, color: Colors.black54),
-                              suffixIcon: _driverSearchQuery.isNotEmpty
-                                  ? IconButton(
-                                      icon: const Icon(Icons.clear, size: 18, color: Colors.black54),
-                                      onPressed: () {
-                                        _driverSearchController.clear();
-                                        setState(() => _driverSearchQuery = '');
-                                      },
-                                    )
-                                  : null,
-                              border: InputBorder.none,
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            ),
-                            onChanged: (val) => setState(() => _driverSearchQuery = val.trim().toLowerCase()),
-                          ),
-                        ),
-
-                        // Inline search results when actively typing
-                        if (_driverSearchQuery.isNotEmpty) ...[
-                          const SizedBox(height: 8),
-                          Container(
-                            constraints: const BoxConstraints(maxHeight: 220),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: Colors.grey.shade300),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.04),
-                                  blurRadius: 8,
-                                  offset: const Offset(0, 3),
-                                ),
-                              ],
-                            ),
-                            child: searchMatches.isEmpty
-                                ? Padding(
-                                    padding: const EdgeInsets.all(16),
-                                    child: Center(
-                                      child: Text(
-                                        'No drivers found matching "$_driverSearchQuery"',
-                                        style: TextStyle(fontSize: 12, color: Colors.grey.shade600, fontWeight: FontWeight.w600),
-                                      ),
-                                    ),
-                                  )
-                                : ListView.separated(
-                                    shrinkWrap: true,
-                                    padding: const EdgeInsets.all(8),
-                                    itemCount: searchMatches.length,
-                                    separatorBuilder: (_, __) => const Divider(height: 1),
-                                    itemBuilder: (context, idx) {
-                                      final d = searchMatches[idx];
-                                      return _buildDriverTile(d, driverActiveTrips);
-                                    },
+                            final Map<String, _DriverAssignStatus> statusMap = {
+                              for (final d in approved)
+                                if ((d['uid'] as String?) != null)
+                                  d['uid'] as String: _evaluateDriverStatus(
+                                    d,
+                                    onlineMap,
+                                    activeLocalRides,
+                                    driverActiveTrips,
+                                    originCoords,
                                   ),
-                          ),
-                        ],
+                            };
 
-                        const SizedBox(height: 10),
+                            final filteredApproved = _sortDriversForBooking(
+                              approved.where((d) => _matchesVehicle(d['vehicleType'] as String?, _selectedVehicleFilter)).toList(),
+                              statusMap,
+                            );
 
-                        // 3. Modern Driver Dropdown / Selector Card
-                        InkWell(
-                          onTap: () => _openDriverPicker(context, approved, driverActiveTrips),
-                          borderRadius: BorderRadius.circular(14),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            decoration: BoxDecoration(
-                              color: selectedDriver != null ? const Color(0xFFFEF9C3) : Colors.white,
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(
-                                color: selectedDriver != null ? const Color(0xFFF59E0B) : Colors.grey.shade300,
-                                width: selectedDriver != null ? 1.4 : 1.2,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.03),
-                                  blurRadius: 6,
-                                  offset: const Offset(0, 2),
-                                ),
-                              ],
-                            ),
-                            child: Row(
-                              children: [
-                                CircleAvatar(
-                                  radius: 20,
-                                  backgroundColor: selectedDriver != null ? C.black : Colors.grey.shade100,
-                                  child: Icon(
-                                    selectedDriver != null
-                                        ? _getDriverVehicleIcon(selectedDriver['vehicleType'] as String?)
-                                        : Icons.person_search_rounded,
-                                    color: selectedDriver != null ? const Color(0xFFFFCC00) : Colors.black54,
-                                    size: 20,
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: selectedDriver == null
-                                      ? Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              'Choose an Approved Driver (${filteredApproved.length})',
-                                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: Colors.black87),
-                                            ),
-                                            const SizedBox(height: 2),
-                                            Text(
-                                              'Tap to search or browse driver list',
-                                              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
-                                            ),
-                                          ],
-                                        )
-                                      : Column(
-                                          crossAxisAlignment: CrossAxisAlignment.start,
-                                          children: [
-                                            Row(
-                                              children: [
-                                                Flexible(
-                                                  child: Text(
-                                                    _safeDriverName(selectedDriver),
-                                                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14, color: Colors.black87),
-                                                    overflow: TextOverflow.ellipsis,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 6),
-                                                Container(
-                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                  decoration: BoxDecoration(
-                                                    color: const Color(0xFFDCFCE7),
-                                                    borderRadius: BorderRadius.circular(6),
-                                                    border: Border.all(color: const Color(0xFFBBF7D0)),
-                                                  ),
-                                                  child: const Text('SELECTED', style: TextStyle(color: Color(0xFF166534), fontSize: 9, fontWeight: FontWeight.w900)),
-                                                ),
-                                              ],
-                                            ),
-                                            const SizedBox(height: 2),
-                                            Text(
-                                              '${selectedDriver['phone'] ?? 'No Phone'} • ${selectedDriver['vehicleType'] ?? 'Bike'}: ${selectedDriver['vehicleModel'] ?? ''}',
-                                              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade700, fontWeight: FontWeight.w500),
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ],
-                                        ),
-                                ),
-                                const SizedBox(width: 8),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                                  decoration: BoxDecoration(
-                                    color: selectedDriver != null ? Colors.amber.shade200 : Colors.grey.shade100,
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                        selectedDriver != null ? 'Change' : 'Select',
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w800,
-                                          color: selectedDriver != null ? Colors.amber.shade900 : Colors.black87,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 2),
-                                      Icon(
-                                        Icons.arrow_drop_down,
-                                        size: 18,
-                                        color: selectedDriver != null ? Colors.amber.shade900 : Colors.black87,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
+                            Map<String, dynamic>? selectedDriver;
+                            if (_selectedRiderUid != null) {
+                              final matches = approved.where((d) => d['uid'] == _selectedRiderUid);
+                              if (matches.isNotEmpty) {
+                                selectedDriver = matches.first;
+                              }
+                            }
+                            final selectedStatus = selectedDriver != null ? statusMap[selectedDriver['uid']] : null;
 
-                        if (_selectedRiderUid != null && driverActiveTrips[_selectedRiderUid]?.isNotEmpty == true)
-                          Container(
-                            margin: const EdgeInsets.only(top: 8),
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: Colors.red.shade50,
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.red.shade200),
-                            ),
-                            child: Row(
-                              children: [
-                                const Icon(Icons.warning_amber_rounded, size: 16, color: Colors.red),
-                                const SizedBox(width: 6),
-                                Expanded(
-                                  child: Text(
-                                    'This driver is already booked for another scheduled trip. Please choose an available driver.',
-                                    style: TextStyle(color: Colors.red.shade800, fontSize: 11, fontWeight: FontWeight.bold),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                      ],
+                            final searchMatches = filteredApproved.where((d) {
+                              if (_driverSearchQuery.isEmpty) return true;
+                              final rawName = (d['name'] ?? '').toString().toLowerCase();
+                              final phone = (d['phone'] ?? '').toString().toLowerCase();
+                              final vType = (d['vehicleType'] ?? '').toString().toLowerCase();
+                              final vModel = (d['vehicleModel'] ?? '').toString().toLowerCase();
+                              final plate = (d['plateNumber'] ?? '').toString().toLowerCase();
+                              final city = (d['lastCity'] ?? '').toString().toLowerCase();
+                              return rawName.contains(_driverSearchQuery) ||
+                                  phone.contains(_driverSearchQuery) ||
+                                  vType.contains(_driverSearchQuery) ||
+                                  vModel.contains(_driverSearchQuery) ||
+                                  plate.contains(_driverSearchQuery) ||
+                                  city.contains(_driverSearchQuery);
+                            }).toList();
+
+                            return _buildDriverSelectorSection(
+                              context: context,
+                              approved: approved,
+                              filteredApproved: filteredApproved,
+                              searchMatches: searchMatches,
+                              selectedDriver: selectedDriver,
+                              selectedStatus: selectedStatus,
+                              statusMap: statusMap,
+                            );
+                          },
+                        );
+                      },
                     );
                   },
                 );
@@ -5177,6 +5222,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
                 labelText: 'Final Confirmed Fare (PKR)',
+                hintText: 'Set final City-to-City amount',
                 prefixIcon: const Icon(Icons.attach_money),
                 filled: true,
                 fillColor: C.grey,
@@ -5192,73 +5238,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                 children: [
                   PrimaryButton(
                     'Confirm Assignment & Link',
-                    onTap: () async {
-                      if (_driverNameController.text.trim().isEmpty || _driverPhoneController.text.trim().isEmpty) {
-                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Please enter driver name and phone number.')));
-                        return;
-                      }
-                      setState(() => _saving = true);
-                      final fareVal = int.tryParse(_fareController.text.trim());
-                      final driverName = _driverNameController.text.trim();
-                      final driverPhone = _driverPhoneController.text.trim();
-
-                      await _rideService.assignDriverToIntercityBooking(
-                        bookingId: widget.bookingId,
-                        riderId: _selectedRiderUid ?? 'admin_assigned',
-                        riderName: driverName,
-                        riderPhone: driverPhone,
-                        confirmedFare: fareVal,
-                      );
-
-                      final finalFare = fareVal ?? ((widget.booking['fare'] is num) ? (widget.booking['fare'] as num).toInt() : 6000);
-                      final String routeFrom = widget.booking["fromCity"] ?? "City";
-                      final String routeTo = widget.booking["toCity"] ?? "City";
-                      final String dateStr = widget.booking["scheduledDate"] ?? widget.booking["departureDate"] ?? "";
-                      final String timeStr = widget.booking["scheduledTime"] ?? widget.booking["departureTime"] ?? "";
-                      final String? passengerUid = widget.booking["customerId"] ?? widget.booking["userId"];
-                      final String? passengerName = widget.booking["customerName"];
-                      final String? passengerPhone = widget.booking["customerPhone"];
-
-                      // 1. Notify Driver (if registered app driver UID)
-                      if (_selectedRiderUid != null && _selectedRiderUid!.isNotEmpty && _selectedRiderUid != 'admin_assigned') {
-                        await NotificationService().notifyDriverTripAssigned(
-                          driverUid: _selectedRiderUid!,
-                          bookingId: widget.bookingId,
-                          fromCity: routeFrom,
-                          toCity: routeTo,
-                          date: dateStr.isNotEmpty ? dateStr : 'Upcoming Date',
-                          time: timeStr.isNotEmpty ? timeStr : 'Scheduled Time',
-                          fare: finalFare,
-                          commissionPercent: 15.0,
-                          customerName: passengerName,
-                          customerPhone: passengerPhone,
-                        );
-                      }
-
-                      // 2. Notify Passenger
-                      if (passengerUid != null && passengerUid.isNotEmpty) {
-                        await NotificationService().notifyPassengerTripConfirmed(
-                          passengerUid: passengerUid,
-                          bookingId: widget.bookingId,
-                          fromCity: routeFrom,
-                          toCity: routeTo,
-                          driverName: driverName,
-                          driverPhone: driverPhone,
-                          fare: finalFare,
-                        );
-                      }
-
-                      widget.onAssigned();
-
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('Trip assigned to $driverName! Notifications sent.'),
-                            backgroundColor: Colors.green,
-                          ),
-                        );
-                      }
-                    },
+                    onTap: () => _handleConfirmAssignment(context),
                   ),
                   const SizedBox(height: 10),
                   OutlinedButton.icon(
@@ -5284,5 +5264,414 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
         ),
       ),
     );
+  }
+
+  Widget _buildDriverSelectorSection({
+    required BuildContext context,
+    required List<Map<String, dynamic>> approved,
+    required List<Map<String, dynamic>> filteredApproved,
+    required List<Map<String, dynamic>> searchMatches,
+    required Map<String, dynamic>? selectedDriver,
+    required _DriverAssignStatus? selectedStatus,
+    required Map<String, _DriverAssignStatus> statusMap,
+  }) {
+    final selectedVInfo = selectedDriver != null ? VehicleCatalog.byKey(selectedDriver['vehicleType'] as String?) : null;
+    final String originCity = (widget.booking['fromCity'] ?? 'Origin').toString();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Icon(Icons.tune, size: 16, color: Colors.black54),
+            const SizedBox(width: 6),
+            const Text('Filter By Vehicle Type:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+            if (widget.booking['vehicleType'] != null) ...[
+              const SizedBox(width: 8),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.shade100,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: Colors.amber.shade300),
+                  ),
+                  child: Text(
+                    'Req: ${widget.booking['vehicleType']}',
+                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.amber.shade900),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 6),
+        _buildVehicleFilterStrip(approved),
+        const SizedBox(height: 12),
+
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'Search & Select Driver (Live GPS):',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+            ),
+            if (selectedDriver != null)
+              TextButton(
+                style: TextButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size(50, 24),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () {
+                  setState(() {
+                    _selectedRiderUid = null;
+                    _driverNameController.clear();
+                    _driverPhoneController.clear();
+                  });
+                },
+                child: const Text('Clear Selection', style: TextStyle(fontSize: 11.5, color: Colors.red)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+
+        Container(
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.grey.shade300),
+          ),
+          child: TextField(
+            controller: _driverSearchController,
+            decoration: InputDecoration(
+              hintText: 'Search driver by name, phone, city, or vehicle...',
+              hintStyle: TextStyle(fontSize: 12.5, color: Colors.grey.shade500),
+              prefixIcon: const Icon(Icons.search, size: 20, color: Colors.black54),
+              suffixIcon: _driverSearchQuery.isNotEmpty
+                  ? IconButton(
+                      icon: const Icon(Icons.clear, size: 18, color: Colors.black54),
+                      onPressed: () {
+                        _driverSearchController.clear();
+                        setState(() => _driverSearchQuery = '');
+                      },
+                    )
+                  : null,
+              border: InputBorder.none,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            ),
+            onChanged: (val) => setState(() => _driverSearchQuery = val.trim().toLowerCase()),
+          ),
+        ),
+
+        if (_driverSearchQuery.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            constraints: const BoxConstraints(maxHeight: 240),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.grey.shade300),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.04),
+                  blurRadius: 8,
+                  offset: const Offset(0, 3),
+                ),
+              ],
+            ),
+            child: searchMatches.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Center(
+                      child: Text(
+                        'No drivers found matching "$_driverSearchQuery"',
+                        style: TextStyle(fontSize: 12, color: Colors.grey.shade600, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.all(8),
+                    itemCount: searchMatches.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (context, idx) => _buildDriverTile(searchMatches[idx], statusMap),
+                  ),
+          ),
+        ],
+
+        const SizedBox(height: 10),
+
+        InkWell(
+          onTap: () => _openDriverPicker(context, approved, statusMap),
+          borderRadius: BorderRadius.circular(14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: selectedDriver != null ? const Color(0xFFFEF9C3) : Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: selectedDriver != null ? const Color(0xFFF59E0B) : Colors.grey.shade300,
+                width: selectedDriver != null ? 1.4 : 1.2,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.03),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  padding: const EdgeInsets.all(5),
+                  decoration: BoxDecoration(
+                    color: selectedDriver != null ? Colors.white : Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: selectedVInfo != null
+                      ? Image.asset(
+                          selectedVInfo.imageAsset,
+                          fit: BoxFit.contain,
+                          errorBuilder: (_, __, ___) => Icon(selectedVInfo.fallbackIcon, color: C.black, size: 20),
+                        )
+                      : const Icon(Icons.person_search_rounded, color: Colors.black54, size: 20),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: selectedDriver == null
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Choose an Approved Driver (${filteredApproved.length})',
+                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: Colors.black87),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'Tap to view all drivers with live GPS & trip status',
+                              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+                            ),
+                          ],
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _safeDriverName(selectedDriver),
+                                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14, color: Colors.black87),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFDCFCE7),
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: const Color(0xFFBBF7D0)),
+                                  ),
+                                  child: const Text('SELECTED', style: TextStyle(color: Color(0xFF166534), fontSize: 9, fontWeight: FontWeight.w900)),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${selectedDriver['phone'] ?? 'No Phone'} • ${selectedVInfo?.shortName ?? 'Bike'}: ${selectedDriver['vehicleModel'] ?? ''}',
+                              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade700, fontWeight: FontWeight.w500),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            if (selectedStatus != null) ...[
+                              const SizedBox(height: 3),
+                              Text(
+                                '${selectedStatus.isOnline ? "ONLINE" : "OFFLINE"} • ${selectedStatus.cityLabel}${selectedStatus.distKmFromOrigin != null ? " (${selectedStatus.distKmFromOrigin!.toStringAsFixed(0)} km from $originCity)" : ""} • ${selectedStatus.agoText}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: selectedStatus.isOutOfCity ? Colors.amber.shade900 : Colors.blue.shade800,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
+                          ],
+                        ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: selectedDriver != null ? Colors.amber.shade200 : Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        selectedDriver != null ? 'Change' : 'Select',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: selectedDriver != null ? Colors.amber.shade900 : Colors.black87,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(
+                        Icons.arrow_drop_down,
+                        size: 18,
+                        color: selectedDriver != null ? Colors.amber.shade900 : Colors.black87,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        if (selectedStatus != null && selectedStatus.isBusy)
+          Container(
+            margin: const EdgeInsets.only(top: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.red.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.red.shade200),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.warning_amber_rounded, size: 16, color: Colors.red),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Driver is currently busy (${selectedStatus.busyText}). Choose another available driver.',
+                    style: TextStyle(color: Colors.red.shade800, fontSize: 11, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else if (selectedStatus != null && selectedStatus.isOutOfCity)
+          Container(
+            margin: const EdgeInsets.only(top: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.amber.shade50,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.amber.shade300),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.wrong_location_outlined, size: 16, color: Colors.amber.shade900),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Out of City Alert: Driver is in ${selectedStatus.cityLabel} (~${selectedStatus.distKmFromOrigin!.toStringAsFixed(0)} km from $originCity). Confirm with driver before assigning.',
+                    style: TextStyle(color: Colors.amber.shade900, fontSize: 11, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Future<void> _handleConfirmAssignment(BuildContext context) async {
+    if (_driverNameController.text.trim().isEmpty || _driverPhoneController.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please enter driver name and phone number.')),
+      );
+      return;
+    }
+
+    final fareVal = int.tryParse(_fareController.text.trim());
+    if (fareVal == null || fareVal <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please set a valid Final Confirmed Fare (PKR > 0).')),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+    try {
+      final driverName = _driverNameController.text.trim();
+      final driverPhone = _driverPhoneController.text.trim();
+
+      String? vehicleModel;
+      String? plateNumber;
+      if (_selectedRiderUid != null && _selectedRiderUid!.isNotEmpty) {
+        final doc = await FirebaseFirestore.instance.collection('users').doc(_selectedRiderUid).get();
+        final data = doc.data();
+        if (data != null) {
+          vehicleModel = data['vehicleModel'] as String?;
+          plateNumber = data['plateNumber'] as String?;
+        }
+      }
+
+      await _rideService.assignDriverToIntercityBooking(
+        bookingId: widget.bookingId,
+        riderId: _selectedRiderUid ?? 'admin_assigned',
+        riderName: driverName,
+        riderPhone: driverPhone,
+        vehicleModel: vehicleModel,
+        plateNumber: plateNumber,
+        confirmedFare: fareVal,
+      );
+
+      final String routeFrom = widget.booking["fromCity"] ?? "City";
+      final String routeTo = widget.booking["toCity"] ?? "City";
+      final String dateStr = widget.booking["scheduledDate"] ?? widget.booking["departureDate"] ?? "";
+      final String timeStr = widget.booking["scheduledTime"] ?? widget.booking["departureTime"] ?? "";
+      final String? passengerUid = widget.booking["customerId"] ?? widget.booking["userId"];
+      final String? passengerName = widget.booking["customerName"];
+      final String? passengerPhone = widget.booking["customerPhone"];
+
+      if (_selectedRiderUid != null && _selectedRiderUid!.isNotEmpty && _selectedRiderUid != 'admin_assigned') {
+        await NotificationService().notifyDriverTripAssigned(
+          driverUid: _selectedRiderUid!,
+          bookingId: widget.bookingId,
+          fromCity: routeFrom,
+          toCity: routeTo,
+          date: dateStr.isNotEmpty ? dateStr : 'Upcoming Date',
+          time: timeStr.isNotEmpty ? timeStr : 'Scheduled Time',
+          fare: fareVal,
+          commissionPercent: 15.0,
+          customerName: passengerName,
+          customerPhone: passengerPhone,
+        );
+      }
+
+      if (passengerUid != null && passengerUid.isNotEmpty) {
+        await NotificationService().notifyPassengerTripConfirmed(
+          passengerUid: passengerUid,
+          bookingId: widget.bookingId,
+          fromCity: routeFrom,
+          toCity: routeTo,
+          driverName: driverName,
+          driverPhone: driverPhone,
+          fare: fareVal,
+        );
+      }
+
+      widget.onAssigned();
+
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Trip assigned to $driverName at PKR $fareVal! Notifications sent.'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 }

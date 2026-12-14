@@ -193,6 +193,17 @@ class AuthService {
     }
 
     await _firestore.collection('users').doc(uid).set(updateData, SetOptions(merge: true));
+
+    if (newRole != 'rider') {
+      final onlineRef = _firestore.collection('online_riders').doc(uid);
+      final onlineDoc = await onlineRef.get();
+      if (onlineDoc.exists) {
+        await onlineRef.set({
+          'isOnline': false,
+          'fcmToken': FieldValue.delete(),
+        }, SetOptions(merge: true)).catchError((_) {});
+      }
+    }
   }
 
   /// Admin rejects an account switch request
@@ -425,6 +436,30 @@ class AuthService {
 
   // SIGN OUT
   Future<void> signOut() async {
+    final uid = _auth.currentUser?.uid;
+    if (uid != null) {
+      try {
+        final batch = _firestore.batch();
+        batch.set(
+          _firestore.collection('users').doc(uid),
+          {'fcmToken': FieldValue.delete()},
+          SetOptions(merge: true),
+        );
+        final onlineDoc = await _firestore.collection('online_riders').doc(uid).get();
+        if (onlineDoc.exists) {
+          batch.set(
+            onlineDoc.reference,
+            {
+              'isOnline': false,
+              'fcmToken': FieldValue.delete(),
+              'updatedAt': FieldValue.serverTimestamp(),
+            },
+            SetOptions(merge: true),
+          );
+        }
+        await batch.commit();
+      } catch (_) {}
+    }
     await _googleSignIn.signOut();
     await _auth.signOut();
   }

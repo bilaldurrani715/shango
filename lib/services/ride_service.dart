@@ -2,6 +2,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:latlong2/latlong.dart';
+import '../models/vehicle_catalog.dart';
+import 'location_service.dart';
 
 class RideModel {
   final String id;
@@ -11,6 +13,7 @@ class RideModel {
   final String? riderId;
   final String? riderName;
   final String? riderPhone;
+  final String? requestedVehicleType;
   final String? vehicleType;
   final String? vehicleModel;
   final String? plateNumber;
@@ -35,6 +38,7 @@ class RideModel {
     this.riderId,
     this.riderName,
     this.riderPhone,
+    this.requestedVehicleType,
     this.vehicleType,
     this.vehicleModel,
     this.plateNumber,
@@ -62,6 +66,7 @@ class RideModel {
       riderId: data['riderId'],
       riderName: data['riderName'],
       riderPhone: data['riderPhone'],
+      requestedVehicleType: data['requestedVehicleType'],
       vehicleType: data['vehicleType'],
       vehicleModel: data['vehicleModel'],
       plateNumber: data['plateNumber'],
@@ -96,6 +101,7 @@ class RideModel {
       'riderId': riderId,
       'riderName': riderName,
       'riderPhone': riderPhone,
+      'requestedVehicleType': requestedVehicleType,
       'vehicleType': vehicleType,
       'vehicleModel': vehicleModel,
       'plateNumber': plateNumber,
@@ -135,7 +141,7 @@ class OnlineRiderInfo {
 class RideService {
   final CollectionReference _ridesRef = FirebaseFirestore.instance.collection('rides');
 
-  /// 1. Create a new ride request
+  /// 1. Create a new ride request (targeted to specific vehicle type)
   Future<String> requestRide({
     required String customerId,
     required String customerName,
@@ -146,11 +152,14 @@ class RideService {
     required LatLng dropLocation,
     required double estimatedFare,
     required double distanceKm,
+    String requestedVehicleType = 'Bike',
   }) async {
+    final normalizedVehicle = VehicleCatalog.normalizeKey(requestedVehicleType);
     final docRef = await _ridesRef.add({
       'customerId': customerId,
       'customerName': customerName,
       'customerPhone': customerPhone,
+      'requestedVehicleType': normalizedVehicle,
       'pickupAddress': pickupAddress,
       'dropAddress': dropAddress,
       'pickupLat': pickupLocation.latitude,
@@ -382,7 +391,7 @@ class RideService {
 
   final CollectionReference _onlineRidersRef = FirebaseFirestore.instance.collection('online_riders');
 
-  /// 10. Update rider online status in Firestore
+  /// 10. Update rider online status in Firestore (always preserves last known GPS in users/{uid})
   Future<void> setRiderOnlineStatus({
     required String uid,
     required bool isOnline,
@@ -390,6 +399,7 @@ class RideService {
     String? vehicleType,
     String? vehicleModel,
   }) async {
+    final normalizedVehicle = vehicleType != null ? VehicleCatalog.normalizeKey(vehicleType) : null;
     if (isOnline && location != null) {
       String? token;
       try {
@@ -401,27 +411,121 @@ class RideService {
         'isOnline': true,
         'lat': location.latitude,
         'lng': location.longitude,
-        'vehicleType': vehicleType ?? 'Bike',
+        'vehicleType': normalizedVehicle ?? 'Bike',
         'vehicleModel': vehicleModel ?? 'Motorbike',
         'updatedAt': FieldValue.serverTimestamp(),
       };
       if (token != null && token.isNotEmpty) {
         onlineData['fcmToken'] = token;
         onlineData['fcmTokenUpdatedAt'] = FieldValue.serverTimestamp();
-        FirebaseFirestore.instance.collection('users').doc(uid).set({
-          'fcmToken': token,
-          'fcmTokenUpdatedAt': FieldValue.serverTimestamp(),
-        }, SetOptions(merge: true)).catchError((_) {});
       }
 
       await _onlineRidersRef.doc(uid).set(onlineData, SetOptions(merge: true));
+      await updateDriverLastLocation(
+        uid: uid,
+        location: location,
+        isOnlineNow: true,
+        fcmToken: token,
+        resolveAddress: true,
+      );
     } else {
       try {
         await _onlineRidersRef.doc(uid).delete();
       } catch (e) {
         debugPrint('Delete online rider error: $e');
       }
+      FirebaseFirestore.instance.collection('users').doc(uid).set({
+        'isOnlineNow': false,
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true)).catchError((_) {});
     }
+  }
+
+  static final Map<String, DateTime> _lastGeocodeTime = {};
+  static final Map<String, LatLng> _lastGeocodeLoc = {};
+
+  /// Known Pakistan cities & regions for zero-latency city identification from GPS
+  static const Map<String, LatLng> knownCities = {
+    'Bannu': LatLng(32.9861, 70.6042),
+    'Lakki Marwat': LatLng(32.6079, 70.9114),
+    'Karak': LatLng(33.1163, 71.0935),
+    'Dera Ismail Khan': LatLng(31.8327, 70.9024),
+    'Kohat': LatLng(33.5889, 71.4429),
+    'Miran Shah': LatLng(33.0005, 70.0711),
+    'Tank': LatLng(32.2162, 70.3820),
+    'Peshawar': LatLng(34.0151, 71.5249),
+    'Mardan': LatLng(34.1986, 72.0404),
+    'Nowshera': LatLng(34.0158, 71.9747),
+    'Swabi': LatLng(34.1202, 72.4698),
+    'Abbottabad': LatLng(34.1688, 73.2215),
+    'Islamabad / Rawalpindi': LatLng(33.6844, 73.0479),
+    'Mianwali': LatLng(32.5839, 71.5370),
+    'Attock': LatLng(33.7680, 72.3607),
+    'Lahore': LatLng(31.5204, 74.3587),
+    'Karachi': LatLng(24.8607, 67.0011),
+  };
+
+  /// Quickly identify closest city name from coordinates
+  static String inferNearestCityName(LatLng loc) {
+    String closest = 'Unknown Area';
+    double minMeters = double.infinity;
+    knownCities.forEach((city, coords) {
+      final d = LocationService.getDistanceBetween(loc, coords);
+      if (d < minMeters) {
+        minMeters = d;
+        closest = city;
+      }
+    });
+    if (minMeters <= 45000) return closest;
+    return '${loc.latitude.toStringAsFixed(3)}, ${loc.longitude.toStringAsFixed(3)}';
+  }
+
+  /// Always save driver's latest GPS coordinates & resolved city/address onto `users/{uid}`
+  Future<void> updateDriverLastLocation({
+    required String uid,
+    required LatLng location,
+    bool? isOnlineNow,
+    String? fcmToken,
+    bool resolveAddress = false,
+  }) async {
+    final inferredCity = inferNearestCityName(location);
+    final Map<String, dynamic> userUpdate = {
+      'lastLat': location.latitude,
+      'lastLng': location.longitude,
+      'lastCity': inferredCity,
+      'lastLocationUpdatedAt': FieldValue.serverTimestamp(),
+    };
+    if (isOnlineNow != null) {
+      userUpdate['isOnlineNow'] = isOnlineNow;
+    }
+    if (fcmToken != null && fcmToken.isNotEmpty) {
+      userUpdate['fcmToken'] = fcmToken;
+      userUpdate['fcmTokenUpdatedAt'] = FieldValue.serverTimestamp();
+    }
+
+    final now = DateTime.now();
+    final prevTime = _lastGeocodeTime[uid];
+    final prevLoc = _lastGeocodeLoc[uid];
+    final movedMeters = prevLoc != null ? LocationService.getDistanceBetween(prevLoc, location) : 99999.0;
+    final shouldGeocode = resolveAddress ||
+        prevTime == null ||
+        now.difference(prevTime).inMinutes >= 5 ||
+        movedMeters >= 800;
+
+    if (shouldGeocode) {
+      _lastGeocodeTime[uid] = now;
+      _lastGeocodeLoc[uid] = location;
+      try {
+        final addr = await LocationService.getAddressFromCoordinates(location);
+        if (addr.isNotEmpty && !addr.startsWith('Current Location (')) {
+          userUpdate['lastAddress'] = addr;
+        }
+      } catch (_) {}
+    }
+
+    await FirebaseFirestore.instance.collection('users').doc(uid).set(userUpdate, SetOptions(merge: true)).catchError((e) {
+      debugPrint('Error updating driver last location: $e');
+    });
   }
 
   /// 11. Update live GPS coordinates of online rider
@@ -435,6 +539,7 @@ class RideService {
       'lng': location.longitude,
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
+    await updateDriverLastLocation(uid: uid, location: location, isOnlineNow: true);
   }
 
   /// 12. Stream all genuinely active online rider locations for passenger / guest map view
@@ -638,12 +743,60 @@ class RideService {
     };
     if (vehicleModel != null) updateData['vehicleModel'] = vehicleModel;
     if (plateNumber != null) updateData['plateNumber'] = plateNumber;
-    if (confirmedFare != null) updateData['fare'] = confirmedFare;
+    if (confirmedFare != null && confirmedFare > 0) {
+      updateData['fare'] = confirmedFare;
+      updateData['fareConfirmed'] = true;
+      updateData['fareSetAt'] = FieldValue.serverTimestamp();
+    }
 
     await FirebaseFirestore.instance
         .collection('intercity_bookings')
         .doc(bookingId)
         .update(updateData);
+  }
+
+  /// 19b. Admin sets final amount & confirms intercity booking (with or without driver assigned yet)
+  Future<void> adminSetIntercityFinalFare({
+    required String bookingId,
+    required int finalFare,
+    String? adminNote,
+  }) async {
+    final docSnap = await FirebaseFirestore.instance.collection('intercity_bookings').doc(bookingId).get();
+    final curData = docSnap.data() ?? {};
+    final hasDriver = (curData['riderName'] as String?)?.isNotEmpty == true;
+
+    await FirebaseFirestore.instance
+        .collection('intercity_bookings')
+        .doc(bookingId)
+        .update({
+          'fare': finalFare,
+          'fareConfirmed': true,
+          'status': hasDriver ? 'confirmed' : 'scheduled',
+          'adminPriceResponse': adminNote?.isNotEmpty == true
+              ? adminNote
+              : 'Final fare PKR $finalFare confirmed by Admin.',
+          'fareSetAt': FieldValue.serverTimestamp(),
+        });
+  }
+
+  /// 19c. Assigned driver declines intercity booking (e.g. out of city or busy) so Admin can reassign
+  Future<void> driverDeclineIntercityBooking({
+    required String bookingId,
+    required String driverName,
+    required String reason,
+  }) async {
+    await FirebaseFirestore.instance
+        .collection('intercity_bookings')
+        .doc(bookingId)
+        .update({
+          'riderId': FieldValue.delete(),
+          'riderName': FieldValue.delete(),
+          'riderPhone': FieldValue.delete(),
+          'status': 'scheduled',
+          'lastDeclinedBy': driverName,
+          'lastDeclineReason': reason,
+          'declinedAt': FieldValue.serverTimestamp(),
+        });
   }
 
   /// 20. Update intercity booking status
@@ -725,41 +878,69 @@ class RideService {
   // INTERCITY ROUTES & VEHICLE TYPES CONFIG
   // ==========================================
 
-  /// Stream dynamic local ride pricing settings configured by Admin
+  /// Stream dynamic local ride pricing settings (per vehicle) configured by Admin
   Stream<Map<String, dynamic>> streamLocalPricing() {
     return FirebaseFirestore.instance
         .collection('app_settings')
         .doc('local_pricing')
         .snapshots()
         .map((snapshot) {
+          final defaultRates = VehicleCatalog.defaultVehicleRatesMap();
           if (!snapshot.exists || snapshot.data() == null) {
             return {
-              'baseFare': 150.0,
-              'perKmRate': 40.0,
+              'baseFare': 80.0,
+              'perKmRate': 25.0,
               'commissionPercent': 15.0,
+              'vehicleRates': defaultRates,
             };
           }
           final data = snapshot.data()!;
+          final rawRates = data['vehicleRates'] as Map<String, dynamic>?;
+          final Map<String, dynamic> mergedRates = {};
+          for (final entry in defaultRates.entries) {
+            final custom = rawRates?[entry.key] as Map<String, dynamic>?;
+            mergedRates[entry.key] = {
+              'baseFare': (custom?['baseFare'] as num?)?.toDouble() ??
+                  (entry.key == 'Bike' && data['baseFare'] is num
+                      ? (data['baseFare'] as num).toDouble()
+                      : entry.value['baseFare']!),
+              'perKmRate': (custom?['perKmRate'] as num?)?.toDouble() ??
+                  (entry.key == 'Bike' && data['perKmRate'] is num
+                      ? (data['perKmRate'] as num).toDouble()
+                      : entry.value['perKmRate']!),
+            };
+          }
           return {
-            'baseFare': (data['baseFare'] as num?)?.toDouble() ?? 150.0,
-            'perKmRate': (data['perKmRate'] as num?)?.toDouble() ?? 40.0,
+            'baseFare': (data['baseFare'] as num?)?.toDouble() ?? 80.0,
+            'perKmRate': (data['perKmRate'] as num?)?.toDouble() ?? 25.0,
             'commissionPercent': (data['commissionPercent'] as num?)?.toDouble() ?? 15.0,
+            'vehicleRates': mergedRates,
           };
         });
   }
 
-  /// Update local ride pricing settings
+  /// Update local ride pricing settings (per-vehicle baseFare & perKmRate + commission)
   Future<void> updateLocalPricing({
-    required double baseFare,
-    required double perKmRate,
+    double? baseFare,
+    double? perKmRate,
     required double commissionPercent,
+    Map<String, Map<String, double>>? vehicleRates,
   }) async {
-    await FirebaseFirestore.instance.collection('app_settings').doc('local_pricing').set({
-      'baseFare': baseFare,
-      'perKmRate': perKmRate,
+    final Map<String, dynamic> payload = {
       'commissionPercent': commissionPercent,
       'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
+    };
+    if (baseFare != null) payload['baseFare'] = baseFare;
+    if (perKmRate != null) payload['perKmRate'] = perKmRate;
+    if (vehicleRates != null) {
+      payload['vehicleRates'] = vehicleRates;
+      final bikeRate = vehicleRates['Bike'];
+      if (bikeRate != null) {
+        payload['baseFare'] = bikeRate['baseFare'] ?? 80.0;
+        payload['perKmRate'] = bikeRate['perKmRate'] ?? 25.0;
+      }
+    }
+    await FirebaseFirestore.instance.collection('app_settings').doc('local_pricing').set(payload, SetOptions(merge: true));
   }
 
   /// Default fallback admin contact info

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/connectivity_service.dart';
 import '../services/location_service.dart';
@@ -34,10 +35,12 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   StreamSubscription<RideModel?>? _promptedRideSub;
   StreamSubscription<Map<String, dynamic>>? _fcmRideSub;
   Timer? _heartbeatTimer;
+  Timer? _backgroundLocationTimer;
   String? _currentPromptedRideId;
   BuildContext? _requestSheetContext;
   bool _isSheetShowing = false;
   bool _isOnActiveRide = false;
+  String _driverVehicleType = 'Bike';
   final Set<String> _dismissedRideIds = {};
 
   // Maximum radius in meters to consider a ride request "nearby"
@@ -47,16 +50,28 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _fetchRiderLocation();
+    _syncDriverProfile();
+    _fetchRiderLocation(saveEvenOffline: true);
     _checkInitialOnlineStatus();
+
+    // Periodically pick up driver's GPS for Admin fleet radar even when offline
+    _backgroundLocationTimer = Timer.periodic(const Duration(seconds: 90), (_) {
+      if (mounted) {
+        _fetchRiderLocation(saveEvenOffline: true);
+      }
+    });
 
     // Listen to foreground FCM ride broadcast events
     _fcmRideSub = NotificationService.incomingRideStream.stream.listen((event) {
       if (!online || !mounted || _isOnActiveRide) return;
       final type = event['type'];
       final rideId = (event['ride_request_id'] ?? event['rideId']) as String?;
+      final reqVehicle = (event['vehicle_type'] ?? event['requested_vehicle_type'])?.toString();
 
       if (type == 'NEW_RIDE_REQUEST' && rideId != null) {
+        if (!VehicleCatalog.matches(_driverVehicleType, reqVehicle)) {
+          return;
+        }
         if (!_isSheetShowing && !_dismissedRideIds.contains(rideId)) {
           _isSheetShowing = true;
           _currentPromptedRideId = rideId;
@@ -81,11 +96,28 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     });
   }
 
+  Future<void> _syncDriverProfile() async {
+    final curUid = FirebaseAuth.instance.currentUser?.uid;
+    if (curUid == null) return;
+    try {
+      final data = await AuthService().getUserData(curUid);
+      if (data != null && mounted) {
+        setState(() {
+          _driverVehicleType = VehicleCatalog.normalizeKey(data['vehicleType']?.toString());
+        });
+      }
+    } catch (_) {}
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Note: Do not mark rider offline when app is detached/minimized,
     // so the rider remains online in Firestore and continues receiving
     // high-priority ride requests via Railway push notifications while closed.
+    if (state == AppLifecycleState.resumed) {
+      _syncDriverProfile();
+      _fetchRiderLocation(saveEvenOffline: true);
+    }
   }
 
   Future<void> _checkInitialOnlineStatus() async {
@@ -102,7 +134,7 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _fetchRiderLocation() async {
+  Future<void> _fetchRiderLocation({bool saveEvenOffline = false}) async {
     final pos = await LocationService.getCurrentPosition();
     if (pos != null && mounted) {
       final loc = LatLng(pos.latitude, pos.longitude);
@@ -110,8 +142,19 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
         riderLocation = loc;
       });
       final curUid = FirebaseAuth.instance.currentUser?.uid;
-      if (curUid != null && online) {
-        _rideService.updateOnlineRiderPosition(uid: curUid, location: loc);
+      if (curUid != null) {
+        if (online) {
+          _rideService.updateOnlineRiderPosition(uid: curUid, location: loc);
+        } else if (saveEvenOffline) {
+          final data = await AuthService().getUserData(curUid);
+          if (data?['role'] == 'rider') {
+            _rideService.updateDriverLastLocation(
+              uid: curUid,
+              location: loc,
+              isOnlineNow: false,
+            );
+          }
+        }
       }
     }
   }
@@ -310,12 +353,13 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
           }
         }
 
-        // Register online rider in Firestore
+        // Store normalized vehicle type and register online rider in Firestore
+        _driverVehicleType = VehicleCatalog.normalizeKey(data?['vehicleType']?.toString());
         await _rideService.setRiderOnlineStatus(
           uid: authUser.uid,
           isOnline: true,
           location: riderLocation,
-          vehicleType: data?['vehicleType'],
+          vehicleType: _driverVehicleType,
           vehicleModel: data?['vehicleModel'],
         );
 
@@ -373,6 +417,10 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
           final now = DateTime.now();
           final nearbyRides = rides.where((ride) {
             if (_dismissedRideIds.contains(ride.id)) return false;
+            // Strict vehicle category filter: ONLY show requests matching this rider's vehicle
+            if (!VehicleCatalog.matches(_driverVehicleType, ride.requestedVehicleType)) {
+              return false;
+            }
             // Prevent old/dummy requests from showing
             final ageSeconds = now.difference(ride.createdAt).inSeconds;
             if (ageSeconds > RideService.maxRideRequestAgeSeconds) return false;
@@ -404,6 +452,7 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     _ridesSub?.cancel();
     _riderGpsSub?.cancel();
     _heartbeatTimer?.cancel();
+    _backgroundLocationTimer?.cancel();
     // Do not mark offline in Firestore on dispose so background receiving continues
     super.dispose();
   }
@@ -413,10 +462,6 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     _promptedRideSub = null;
 
     final ctx = _requestSheetContext;
-    _requestSheetContext = null;
-    _isSheetShowing = false;
-    _currentPromptedRideId = null;
-
     if (ctx != null && ctx.mounted) {
       try {
         if (Navigator.of(ctx).canPop()) {
@@ -426,6 +471,9 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
         debugPrint('Error dismissing request sheet: $e');
       }
     }
+    _isSheetShowing = false;
+    _requestSheetContext = null;
+    _currentPromptedRideId = null;
 
     if (reason != null && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -494,7 +542,19 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text('New ride request', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('New ride request', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                        if (ride.requestedVehicleType != null)
+                          Text(
+                            'Vehicle: ${VehicleCatalog.displayNameFor(ride.requestedVehicleType)}',
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.amber.shade900),
+                          ),
+                      ],
+                    ),
+                  ),
                   Row(
                     children: [
                       Container(
@@ -512,6 +572,9 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
                         tooltip: 'Close',
                         onPressed: () {
                           _dismissedRideIds.add(ride.id);
+                          if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                            Navigator.of(sheetContext).pop();
+                          }
                           _dismissCurrentRequest();
                         },
                       ),
@@ -524,6 +587,9 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
                 totalSeconds: remainingSeconds,
                 onTimeout: () {
                   _dismissedRideIds.add(ride.id);
+                  if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                    Navigator.of(sheetContext).pop();
+                  }
                   _dismissCurrentRequest(reason: 'Ride request expired.');
                 },
               ),
@@ -564,6 +630,9 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
                       fg: C.white,
                       onTap: () {
                         _dismissedRideIds.add(ride.id);
+                        if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                          Navigator.of(sheetContext).pop();
+                        }
                         _dismissCurrentRequest();
                       },
                     ),
@@ -576,6 +645,9 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
                       fg: C.white,
                       onTap: () async {
                         _dismissedRideIds.add(ride.id);
+                        if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                          Navigator.of(sheetContext).pop();
+                        }
                         _dismissCurrentRequest();
 
                         final user = FirebaseAuth.instance.currentUser;
@@ -1291,7 +1363,63 @@ class _RiderAssignedIntercityScreenState extends State<RiderAssignedIntercityScr
                       const SizedBox(height: 12),
                       Row(
                         children: [
-                          if (status == 'confirmed')
+                          if (status == 'confirmed') ...[
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.red.shade700,
+                                side: BorderSide(color: Colors.red.shade300),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                              icon: const Icon(Icons.close, size: 16),
+                              label: const Text('Decline', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
+                              onPressed: () async {
+                                final reason = await showDialog<String>(
+                                  context: context,
+                                  builder: (dCtx) => SimpleDialog(
+                                    title: const Text('Decline Assigned Trip?', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                                    children: [
+                                      SimpleDialogOption(
+                                        onPressed: () => Navigator.pop(dCtx, 'Currently out of city'),
+                                        child: const Text('📍 Currently out of city'),
+                                      ),
+                                      SimpleDialogOption(
+                                        onPressed: () => Navigator.pop(dCtx, 'Busy on another ride'),
+                                        child: const Text('🚕 Busy on another ride'),
+                                      ),
+                                      SimpleDialogOption(
+                                        onPressed: () => Navigator.pop(dCtx, 'Vehicle unavailable / maintenance'),
+                                        child: const Text('🔧 Vehicle unavailable'),
+                                      ),
+                                      SimpleDialogOption(
+                                        onPressed: () => Navigator.pop(dCtx),
+                                        child: const Text('Cancel', style: TextStyle(color: Colors.grey)),
+                                      ),
+                                    ],
+                                  ),
+                                );
+                                if (reason != null) {
+                                  final driverName = (data['riderName'] ?? 'Driver').toString();
+                                  await _rideService.driverDeclineIntercityBooking(
+                                    bookingId: bookingId,
+                                    driverName: driverName,
+                                    reason: reason,
+                                  );
+                                  await NotificationService().notifyAdminDriverDeclinedIntercity(
+                                    driverName: driverName,
+                                    fromCity: from.toString(),
+                                    toCity: to.toString(),
+                                    reason: reason,
+                                    bookingId: bookingId,
+                                  );
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(content: Text('Trip declined. Admin has been notified to reassign.')),
+                                    );
+                                  }
+                                }
+                              },
+                            ),
+                            const SizedBox(width: 8),
                             Expanded(
                               child: ElevatedButton.icon(
                                 style: ElevatedButton.styleFrom(
@@ -1309,7 +1437,8 @@ class _RiderAssignedIntercityScreenState extends State<RiderAssignedIntercityScr
                                 },
                               ),
                             ),
-                          if (status == 'confirmed') const SizedBox(width: 8),
+                            const SizedBox(width: 8),
+                          ],
                           Expanded(
                             child: ElevatedButton.icon(
                               style: ElevatedButton.styleFrom(

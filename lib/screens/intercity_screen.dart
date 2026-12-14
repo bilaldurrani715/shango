@@ -166,7 +166,22 @@ const List<VehicleOption> vehicleTypes = [
 ];
 
 class IntercityBookingScreen extends StatefulWidget {
-  const IntercityBookingScreen({super.key});
+  final String? initialVehicleKey;
+  final int initialTabIndex;
+  final String? initialPickupAddress;
+  final String? initialDropAddress;
+  final LatLng? initialPickupCoordinates;
+  final LatLng? initialDropCoordinates;
+
+  const IntercityBookingScreen({
+    super.key,
+    this.initialVehicleKey,
+    this.initialTabIndex = 0,
+    this.initialPickupAddress,
+    this.initialDropAddress,
+    this.initialPickupCoordinates,
+    this.initialDropCoordinates,
+  });
 
   @override
   State<IntercityBookingScreen> createState() => _IntercityBookingScreenState();
@@ -186,7 +201,7 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   bool _isRoundTrip = false; // false = One Way, true = Two Way (Round Trip)
   CityRoute _selectedRoute = availableRoutes[0];
   int _selectedRouteIndex = 0;
-  String _selectedVehicleKey = 'AC Sedan Car';
+  late String _selectedVehicleKey = widget.initialVehicleKey ?? 'AC Sedan Car';
   DateTime _selectedDate = DateTime.now().add(const Duration(hours: 3));
   TimeOfDay _selectedTime = const TimeOfDay(hour: 8, minute: 30);
   
@@ -194,14 +209,10 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   DateTime _returnDate = DateTime.now().add(const Duration(days: 1));
   TimeOfDay _returnTime = const TimeOfDay(hour: 17, minute: 0);
 
-  // Price Negotiation
-  final TextEditingController _offeredPriceController = TextEditingController();
-  bool _userHasCustomPrice = false;
-
-  final TextEditingController _pickupAddressController = TextEditingController();
-  final TextEditingController _dropAddressController = TextEditingController();
-  LatLng? _pickupCoordinates;
-  LatLng? _dropCoordinates;
+  late final TextEditingController _pickupAddressController = TextEditingController(text: widget.initialPickupAddress ?? '');
+  late final TextEditingController _dropAddressController = TextEditingController(text: widget.initialDropAddress ?? '');
+  late LatLng? _pickupCoordinates = widget.initialPickupCoordinates;
+  late LatLng? _dropCoordinates = widget.initialDropCoordinates;
 
   final TextEditingController _phoneController = TextEditingController();
   final TextEditingController _nameController = TextEditingController();
@@ -216,9 +227,12 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
+    _tabController = TabController(
+      length: 2,
+      vsync: this,
+      initialIndex: widget.initialTabIndex.clamp(0, 1),
+    );
     _loadUserInitialData();
-    _syncDefaultOfferedPrice();
     _contactSub = _rideService.streamAdminContactInfo().listen((info) {
       if (mounted) {
         setState(() {
@@ -231,13 +245,6 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         });
       }
     });
-  }
-
-  void _syncDefaultOfferedPrice() {
-    if (!_userHasCustomPrice) {
-      final std = _calculateStandardFare();
-      _offeredPriceController.text = '$std';
-    }
   }
 
   Future<void> _loadUserInitialData() async {
@@ -261,7 +268,6 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   void dispose() {
     _contactSub?.cancel();
     _tabController.dispose();
-    _offeredPriceController.dispose();
     _pickupAddressController.dispose();
     _dropAddressController.dispose();
     _phoneController.dispose();
@@ -582,9 +588,6 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         : _dropAddressController.text.trim();
     
     final standardFare = _calculateStandardFare();
-    final parsedOffered = int.tryParse(_offeredPriceController.text.trim());
-    final finalFare = (parsedOffered != null && parsedOffered > 0) ? parsedOffered : standardFare;
-    final isNegotiated = (finalFare != standardFare);
 
     final timeStr = _formatTimeOfDay(_selectedTime);
     final dateStr = '${_selectedDate.day}/${_selectedDate.month}/${_selectedDate.year}';
@@ -594,9 +597,10 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
     setState(() => _submitting = true);
 
     try {
+      final passengerName = _nameController.text.trim().isNotEmpty ? _nameController.text.trim() : 'Passenger';
       final docRef = await FirebaseFirestore.instance.collection('intercity_bookings').add({
         'customerId': user?.uid ?? 'guest',
-        'customerName': _nameController.text.trim().isNotEmpty ? _nameController.text.trim() : 'Passenger',
+        'customerName': passengerName,
         'customerPhone': _phoneController.text.trim(),
         'isRoundTrip': _isRoundTrip,
         'tripType': _isRoundTrip ? 'two_way' : 'one_way',
@@ -608,9 +612,9 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         'dropCoordinates': _dropCoordinates != null ? {'latitude': _dropCoordinates!.latitude, 'longitude': _dropCoordinates!.longitude} : null,
         'vehicleType': _selectedVehicleKey,
         'standardFare': standardFare,
-        'offeredFare': finalFare,
-        'fare': finalFare,
-        'isNegotiated': isNegotiated,
+        'fare': 0, // Final fare is set exclusively from Admin side
+        'fareConfirmed': false,
+        'isNegotiated': false,
         'scheduledDate': dateStr,
         'scheduledTime': timeStr,
         'returnDate': _isRoundTrip ? returnDateStr : null,
@@ -618,17 +622,17 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         'notes': _notesController.text.trim(),
         'adminPhone': adminPhone,
         'adminWhatsApp': adminWhatsApp,
-        'status': isNegotiated ? 'under_negotiation' : 'scheduled', // 'under_negotiation', 'scheduled', 'confirmed', 'completed', 'cancelled'
-        'negotiationStatus': isNegotiated ? 'under_review' : 'standard', // 'under_review', 'admin_countered', 'price_approved', 'price_rejected'
-        'adminPriceResponse': isNegotiated ? 'Passenger proposed PKR $finalFare (Standard: PKR $standardFare). Awaiting Admin approval.' : null,
+        'status': 'scheduled',
+        'negotiationStatus': 'admin_fare_pending',
+        'adminPriceResponse': 'Awaiting Admin confirmation & final fare amount.',
         'createdAt': FieldValue.serverTimestamp(),
       });
 
       await NotificationService().notifyAdminNewIntercityBooking(
-        passengerName: _nameController.text.trim().isNotEmpty ? _nameController.text.trim() : 'Passenger',
+        passengerName: passengerName,
         fromCity: fromCity,
         toCity: toCity,
-        fare: finalFare,
+        vehicleType: _selectedVehicleKey,
         bookingId: docRef.id,
       );
 
@@ -637,14 +641,11 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         _showConfirmationDialog(
           bookingId: docRef.id,
           isRoundTrip: _isRoundTrip,
-          isNegotiated: isNegotiated,
           fromCity: fromCity,
           toCity: toCity,
           pickup: pickup,
           drop: drop,
           vehicle: _selectedVehicleKey,
-          fare: finalFare,
-          standardFare: standardFare,
           dateStr: dateStr,
           timeStr: timeStr,
           returnDateStr: returnDateStr,
@@ -665,14 +666,11 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   void _showConfirmationDialog({
     required String bookingId,
     required bool isRoundTrip,
-    required bool isNegotiated,
     required String fromCity,
     required String toCity,
     required String pickup,
     required String drop,
     required String vehicle,
-    required int fare,
-    required int standardFare,
     required String dateStr,
     required String timeStr,
     required String returnDateStr,
@@ -686,16 +684,16 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
         title: Row(
           children: [
-            CircleAvatar(
-              backgroundColor: isNegotiated ? Colors.amber.shade200 : C.yellow,
+            const CircleAvatar(
+              backgroundColor: C.yellow,
               radius: 20,
-              child: Icon(isNegotiated ? Icons.handshake : Icons.check, color: C.black, size: 22),
+              child: Icon(Icons.check, color: C.black, size: 22),
             ),
             const SizedBox(width: 12),
-            Expanded(
+            const Expanded(
               child: Text(
-                isNegotiated ? 'Price Offer Submitted!' : 'Ride Booked & Scheduled!',
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                'Booking Request Sent!',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
               ),
             ),
           ],
@@ -708,23 +706,21 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: isNegotiated ? Colors.amber.shade50 : Colors.green.shade50,
+                  color: Colors.green.shade50,
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: isNegotiated ? Colors.amber.shade300 : Colors.green.shade300),
+                  border: Border.all(color: Colors.green.shade300),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
                       isRoundTrip ? '$fromCity ⇄ $toCity (Round Trip)' : '$fromCity ➔ $toCity (One Way)',
-                      style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: isNegotiated ? Colors.amber.shade900 : Colors.green.shade900),
+                      style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: Colors.green.shade900),
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      isNegotiated
-                          ? 'Your Offered Price: PKR $fare (Std: PKR $standardFare)'
-                          : 'Fixed Fare: PKR $fare • $vehicle',
-                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: isNegotiated ? Colors.black87 : Colors.green.shade900),
+                      'Vehicle: $vehicle',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: Colors.green.shade900),
                     ),
                     const SizedBox(height: 4),
                     Text(
@@ -742,23 +738,22 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                 ),
               ),
               const SizedBox(height: 14),
-              if (isNegotiated)
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(color: Colors.blue.shade50, borderRadius: BorderRadius.circular(10)),
-                  child: Row(
-                    children: [
-                      Icon(Icons.info_outline, color: Colors.blue.shade800, size: 18),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          'Your proposed price is sent to the Admin. Once approved, the admin will assign a driver and link you directly.',
-                          style: TextStyle(fontSize: 11, color: Colors.black87),
-                        ),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(color: Colors.blue.shade50, borderRadius: BorderRadius.circular(10)),
+                child: Row(
+                  children: [
+                    Icon(Icons.info_outline, color: Colors.blue.shade800, size: 18),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        'Your booking has been sent to ShanGo Admin. Admin will confirm your final amount and assign a driver shortly.',
+                        style: TextStyle(fontSize: 11.5, color: Colors.black87),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
+              ),
               const SizedBox(height: 12),
               const Text(
                 'Direct Contact & Helpline:',
@@ -766,7 +761,7 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
               ),
               const SizedBox(height: 6),
               Text(
-                '• Passenger Phone: $passengerPhone\n• Admin Helpline: $adminPhone\n• You can check status in "My Bookings" tab anytime.',
+                '• Passenger Phone: $passengerPhone\n• Admin Helpline: $adminPhone\n• You can check final fare & driver status in "My Bookings" tab anytime.',
                 style: const TextStyle(fontSize: 12, color: Colors.black87, height: 1.4),
               ),
               const SizedBox(height: 16),
@@ -796,7 +791,7 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                       ),
                       onPressed: () => _openWhatsApp(
                         adminWhatsApp,
-                        'Hello ShanGo Admin, I submitted an Intercity Ride request from $fromCity to $toCity on $dateStr at $timeStr. Offered Price: PKR $fare. Ref: ${bookingId.substring(0, 6)}.',
+                        'Hello ShanGo Admin, I submitted an Intercity Ride request from $fromCity to $toCity ($vehicle) on $dateStr at $timeStr. Ref: ${bookingId.substring(0, 6)}.',
                       ),
                       icon: const Icon(Icons.chat, size: 18),
                       label: const Text('WhatsApp', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
@@ -860,14 +855,10 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   }
 
   Widget _buildBookingFormTab() {
-    final standardFare = _calculateStandardFare();
     final timeStr = _formatTimeOfDay(_selectedTime);
     final dateStr = '${_selectedDate.day}/${_selectedDate.month}/${_selectedDate.year}';
     final returnDateStr = '${_returnDate.day}/${_returnDate.month}/${_returnDate.year}';
     final returnTimeStr = _formatTimeOfDay(_returnTime);
-
-    final enteredPrice = int.tryParse(_offeredPriceController.text.trim()) ?? standardFare;
-    final isDiscountPropose = enteredPrice < standardFare;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(18),
@@ -900,7 +891,7 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        'Doorstep Pickup • Negotiable Fares • Admin Approved Drivers',
+                        'Doorstep Pickup • Admin Confirmed Fare • Approved Drivers',
                         style: TextStyle(color: Colors.white.withValues(alpha: 0.8), fontSize: 11),
                       ),
                     ],
@@ -922,7 +913,6 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                   onTap: () {
                     setState(() {
                       _isRoundTrip = false;
-                      _syncDefaultOfferedPrice();
                     });
                   },
                   borderRadius: BorderRadius.circular(14),
@@ -956,7 +946,6 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                   onTap: () {
                     setState(() {
                       _isRoundTrip = true;
-                      _syncDefaultOfferedPrice();
                     });
                   },
                   borderRadius: BorderRadius.circular(14),
@@ -1079,14 +1068,12 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                       if (val == -1) {
                         setState(() {
                           _isCustomRoute = true;
-                          _syncDefaultOfferedPrice();
                         });
                       } else if (val != null) {
                         setState(() {
                           _isCustomRoute = false;
                           _selectedRouteIndex = val;
                           _selectedRoute = routes[val];
-                          _syncDefaultOfferedPrice();
                         });
                       }
                     },
@@ -1161,12 +1148,10 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
               return Column(
                 children: vehicles.map((v) {
                   final isSelected = _selectedVehicleKey == v.key;
-                  final price = _calculateStandardFare(vehicleKey: v.key);
                   return InkWell(
                     onTap: () {
                       setState(() {
                         _selectedVehicleKey = v.key;
-                        _syncDefaultOfferedPrice();
                       });
                     },
                     borderRadius: BorderRadius.circular(16),
@@ -1207,18 +1192,20 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                             ),
                           ),
                           const SizedBox(width: 8),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Text(
-                                'PKR $price',
-                                style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: C.black),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: isSelected ? C.black : Colors.grey.shade100,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              'Admin Final Fare',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: isSelected ? C.yellow : Colors.black54,
                               ),
-                              Text(
-                                _isRoundTrip ? 'Standard Fare' : 'Standard Fare',
-                                style: const TextStyle(fontSize: 10, color: Colors.black54, fontWeight: FontWeight.bold),
-                              ),
-                            ],
+                            ),
                           ),
                         ],
                       ),
@@ -1489,140 +1476,48 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
             ),
           ),
 
-          const SizedBox(height: 24),
+          const SizedBox(height: 20),
 
-          // 5. PRICE NEGOTIATION & OFFER BOX
+          // 5. ADMIN FINAL FARE CONFIRMATION NOTICE
           Container(
-            padding: const EdgeInsets.all(18),
+            padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.amber.shade300, width: 1.8),
-              boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 8, offset: Offset(0, 3))],
+              color: const Color(0xFFFFFBEB),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: C.yellow, width: 1.5),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Row(
               children: [
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(color: Colors.amber.shade100, shape: BoxShape.circle),
-                      child: const Icon(Icons.handshake, color: Colors.black87, size: 22),
-                    ),
-                    const SizedBox(width: 10),
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('Price Negotiation & Offer', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
-                          Text('Propose your fair fare to Admin', style: TextStyle(fontSize: 11, color: Colors.black54)),
-                        ],
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: const BoxDecoration(color: C.black, shape: BoxShape.circle),
+                  child: const Icon(Icons.admin_panel_settings, color: C.yellow, size: 22),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Final Amount Set By Admin', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14.5)),
+                      SizedBox(height: 2),
+                      Text(
+                        'After you submit this booking, ShanGo Admin will review your route and notify you with the final confirmed amount and assigned driver.',
+                        style: TextStyle(fontSize: 12, color: Colors.black87, height: 1.35),
                       ),
-                    ),
-                  ],
-                ),
-                const Divider(height: 20),
-
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text('Standard Estimated Fare:', style: TextStyle(color: Colors.black54, fontSize: 13)),
-                    Text('PKR $standardFare', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                  ],
-                ),
-                const SizedBox(height: 12),
-
-                const Text('Your Offered Price (PKR):', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
-                const SizedBox(height: 6),
-
-                Row(
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.remove_circle, color: C.black, size: 30),
-                      onPressed: () {
-                        final cur = int.tryParse(_offeredPriceController.text.trim()) ?? standardFare;
-                        if (cur > 1000) {
-                          setState(() {
-                            _userHasCustomPrice = true;
-                            _offeredPriceController.text = '${cur - 500}';
-                          });
-                        }
-                      },
-                    ),
-                    Expanded(
-                      child: TextField(
-                        controller: _offeredPriceController,
-                        keyboardType: TextInputType.number,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 20, color: C.black),
-                        onChanged: (val) {
-                          setState(() => _userHasCustomPrice = true);
-                        },
-                        decoration: InputDecoration(
-                          hintText: '$standardFare',
-                          filled: true,
-                          fillColor: C.grey,
-                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
-                          contentPadding: const EdgeInsets.symmetric(vertical: 12),
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.add_circle, color: C.black, size: 30),
-                      onPressed: () {
-                        final cur = int.tryParse(_offeredPriceController.text.trim()) ?? standardFare;
-                        setState(() {
-                          _userHasCustomPrice = true;
-                          _offeredPriceController.text = '${cur + 500}';
-                        });
-                      },
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-
-                if (_userHasCustomPrice && isDiscountPropose)
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(color: Colors.green.shade50, borderRadius: BorderRadius.circular(8)),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.check_circle, color: Colors.green, size: 14),
-                        const SizedBox(width: 6),
-                        Text(
-                          'Offering PKR ${standardFare - enteredPrice} lower than standard price',
-                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.green.shade900),
-                        ),
-                      ],
-                    ),
+                    ],
                   ),
-                if (_userHasCustomPrice)
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: () {
-                        setState(() {
-                          _userHasCustomPrice = false;
-                          _offeredPriceController.text = '$standardFare';
-                        });
-                      },
-                      child: const Text('Reset to Standard Fare', style: TextStyle(fontSize: 12, color: Colors.blueAccent)),
-                    ),
-                  ),
+                ),
               ],
             ),
           ),
 
-          const SizedBox(height: 24),
+          const SizedBox(height: 22),
 
           if (_submitting)
             const Center(child: CircularProgressIndicator(color: C.yellow))
           else
             PrimaryButton(
-              enteredPrice != standardFare
-                  ? 'Submit Ride Offer (PKR $enteredPrice)'
-                  : 'Confirm & Book Intercity Ride (PKR $standardFare)',
+              'Submit City-to-City Booking',
               onTap: _submitBooking,
             ),
           const SizedBox(height: 30),
@@ -1696,8 +1591,9 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
             final bookingId = doc.id;
             final from = data['fromCity'] ?? 'Bannu';
             final to = data['toCity'] ?? 'Peshawar';
-            final fare = data['fare'] ?? 0;
-            final standardFare = data['standardFare'] ?? fare;
+            final fare = (data['fare'] as num?)?.toInt() ?? 0;
+            final bool fareConfirmed = (data['fareConfirmed'] == true && fare > 0) ||
+                (data['negotiationStatus'] != 'admin_fare_pending' && fare > 0);
             final vehicle = data['vehicleType'] ?? 'Car';
             final isRoundTrip = data['isRoundTrip'] == true || data['tripType'] == 'two_way';
             final dateStr = data['scheduledDate'] ?? '';
@@ -1705,9 +1601,7 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
             final returnDate = data['returnDate'];
             final returnTime = data['returnTime'];
             final status = data['status'] ?? 'scheduled';
-            final negStatus = data['negotiationStatus'] ?? 'standard';
             final adminResponse = data['adminPriceResponse'] as String?;
-            final counterPrice = (data['counterPrice'] as num?)?.toInt();
             final adminNum = data['adminPhone'] ?? adminPhone;
 
             return Container(
@@ -1716,10 +1610,8 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                 color: Colors.white,
                 borderRadius: BorderRadius.circular(18),
                 border: Border.all(
-                  color: negStatus == 'admin_countered'
-                      ? Colors.blue.shade300
-                      : (negStatus == 'under_review' ? Colors.amber.shade300 : Colors.grey.shade200),
-                  width: negStatus == 'admin_countered' ? 2 : 1,
+                  color: fareConfirmed ? Colors.grey.shade200 : Colors.amber.shade300,
+                  width: fareConfirmed ? 1 : 1.4,
                 ),
                 boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 6, offset: Offset(0, 2))],
               ),
@@ -1763,88 +1655,51 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                       '🔄 Return: $returnDate at ${returnTime ?? ""}',
                       style: TextStyle(color: Colors.green.shade800, fontSize: 13, fontWeight: FontWeight.w700),
                     ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 8),
 
-                  // Fare & Negotiation Status Banner
-                  if (negStatus == 'under_review') ...[
+                  // Admin-Only Final Fare Status Banner
+                  if (fareConfirmed) ...[
                     Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(color: Colors.amber.shade50, borderRadius: BorderRadius.circular(10), border: Border.all(color: Colors.amber.shade200)),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF0FDF4),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFBBF7D0)),
+                      ),
                       child: Row(
                         children: [
-                          const Icon(Icons.hourglass_top, color: Colors.amber, size: 20),
+                          const Icon(Icons.verified, color: Color(0xFF166534), size: 18),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              'Price Offer Under Review: You offered PKR $fare (Standard: PKR $standardFare). Admin is reviewing your proposal.',
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.black87),
+                              'Final Fare Confirmed by Admin: PKR $fare',
+                              style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Color(0xFF166534)),
                             ),
                           ),
                         ],
                       ),
                     ),
-                  ] else if (negStatus == 'admin_countered' && counterPrice != null) ...[
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(color: Colors.blue.shade50, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.blue.shade300)),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(Icons.campaign, color: Colors.blue.shade800, size: 20),
-                              const SizedBox(width: 8),
-                              Text('Admin Counter Offer: PKR $counterPrice', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Colors.blue.shade900)),
-                            ],
-                          ),
-                          if (adminResponse != null) ...[
-                            const SizedBox(height: 4),
-                            Text('"$adminResponse"', style: TextStyle(fontSize: 12, color: Colors.grey.shade800, fontStyle: FontStyle.italic)),
-                          ],
-                          const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: ElevatedButton(
-                                  style: ElevatedButton.styleFrom(backgroundColor: Colors.green.shade700, foregroundColor: Colors.white, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
-                                  onPressed: () async {
-                                    final messenger = ScaffoldMessenger.of(context);
-                                    await _rideService.passengerAcceptCounterPrice(bookingId, counterPrice);
-                                    messenger.showSnackBar(SnackBar(content: Text('Agreed on PKR $counterPrice! Driver will be assigned.')));
-                                  },
-                                  child: Text('Accept PKR $counterPrice', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              OutlinedButton(
-                                style: OutlinedButton.styleFrom(shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
-                                onPressed: () => _showReofferDialog(context, bookingId, counterPrice),
-                                child: const Text('Re-offer', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ] else if (negStatus == 'price_rejected') ...[
+                  ] else ...[
                     Container(
                       padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(color: Colors.red.shade50, borderRadius: BorderRadius.circular(10), border: Border.all(color: Colors.red.shade200)),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      decoration: BoxDecoration(
+                        color: Colors.amber.shade50,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.amber.shade300),
+                      ),
+                      child: Row(
                         children: [
-                          Text('❌ Price Offer Declined: ${adminResponse ?? "Price too low"}', style: TextStyle(color: Colors.red.shade900, fontSize: 12, fontWeight: FontWeight.bold)),
-                          const SizedBox(height: 6),
-                          ElevatedButton(
-                            style: ElevatedButton.styleFrom(backgroundColor: C.black, foregroundColor: C.yellow, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8))),
-                            onPressed: () => _showReofferDialog(context, bookingId, standardFare),
-                            child: const Text('Re-Submit New Offer / Standard Price', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                          Icon(Icons.hourglass_top, color: Colors.amber.shade900, size: 18),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              adminResponse ?? 'Awaiting Admin confirmation & final amount.',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.black87),
+                            ),
                           ),
                         ],
                       ),
                     ),
-                  ] else ...[
-                    Text('Confirmed Fare: PKR $fare', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
                   ],
 
                   // Driver Details Card when driver is assigned
@@ -1991,52 +1846,6 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
           },
         );
       },
-    );
-  }
-
-  void _showReofferDialog(BuildContext context, String bookingId, int currentPrice) {
-    final reofferController = TextEditingController(text: '$currentPrice');
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text('Re-Offer Price', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('Enter your revised fare offer in PKR:', style: TextStyle(fontSize: 13)),
-            const SizedBox(height: 10),
-            TextField(
-              controller: reofferController,
-              keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: 'Revised Price (PKR)',
-                filled: true,
-                fillColor: C.grey,
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: C.yellow, foregroundColor: C.black, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
-            onPressed: () async {
-              final newPrice = int.tryParse(reofferController.text.trim());
-              if (newPrice != null && newPrice > 0) {
-                Navigator.pop(ctx);
-                await _rideService.passengerReofferPrice(bookingId, newPrice);
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Revised offer of PKR $newPrice submitted!')));
-                }
-              }
-            },
-            child: const Text('Submit Offer', style: TextStyle(fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ),
     );
   }
 }

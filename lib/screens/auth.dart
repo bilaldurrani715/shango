@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/notification_service.dart';
 import '../theme.dart';
@@ -134,7 +135,10 @@ class _LoginScreenState extends State<LoginScreen> {
         if (user.email == 'shango1132@gmail.com' || user.email == 'shango@gmail.com') {
           await _authService.setUserAdminStatus(user.uid, isAdmin: true);
         }
+        await NotificationService().saveUserFcmToken(user.uid);
         NotificationService().startLiveNotificationListener(user.uid, isAdmin: true);
+      } else {
+        await NotificationService().saveUserFcmToken(user.uid);
       }
     }
 
@@ -517,6 +521,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           final bool isAdmin = data?['isAdmin'] == true || data?['role'] == 'admin' || email == 'shango1132@gmail.com' || email == 'shango@gmail.com';
                           if (isAdmin) {
                             await _authService.setUserAdminStatus(uid, isAdmin: true);
+                            await NotificationService().saveUserFcmToken(uid);
                             NotificationService().startLiveNotificationListener('admin', isAdmin: true);
                             if (!ctx.mounted) return;
                             Navigator.pop(ctx);
@@ -750,13 +755,31 @@ class _SignupScreenState extends State<SignupScreen> {
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  initialValue: _vehicleType,
-                  decoration: const InputDecoration(prefixIcon: Icon(Icons.two_wheeler)),
-                  items: const [
-                    DropdownMenuItem(value: 'Bike', child: Text('Motorbike / Scooter')),
-                    DropdownMenuItem(value: 'Auto', child: Text('Rickshaw / Auto')),
-                    DropdownMenuItem(value: 'Car', child: Text('Car / Taxi')),
-                  ],
+                  initialValue: VehicleCatalog.normalizeKey(_vehicleType),
+                  decoration: const InputDecoration(
+                    labelText: 'Vehicle Type',
+                    prefixIcon: Icon(Icons.commute),
+                  ),
+                  items: VehicleCatalog.driverVehicleOptions
+                      .map(
+                        (v) => DropdownMenuItem(
+                          value: v.key,
+                          child: Row(
+                            children: [
+                              Image.asset(
+                                v.imageAsset,
+                                width: 26,
+                                height: 26,
+                                fit: BoxFit.contain,
+                                errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, size: 20),
+                              ),
+                              const SizedBox(width: 10),
+                              Text(v.displayName),
+                            ],
+                          ),
+                        ),
+                      )
+                      .toList(),
                   onChanged: (v) => setState(() => _vehicleType = v ?? 'Bike'),
                 ),
                 const SizedBox(height: 14),

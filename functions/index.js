@@ -9,6 +9,96 @@ const MAX_RADIUS_KM = 7.0;
 // Maximum request validity in seconds (90s matching passenger searching screen)
 const RIDE_TTL_SECONDS = 90;
 
+const VEHICLE_DISPLAY_NAMES = {
+  Bike: 'Motorcycle',
+  Auto: 'Rickshaw',
+  'Para Rickshaw': 'Para Rickshaw (Chingchi)',
+  Ambulance: 'Ambulance',
+  Car: 'Car (City to City)',
+  Truck: 'Truck',
+  Bus: 'Bus',
+  Wagon: 'Wagon',
+};
+
+function normalizeVehicleType(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (!v) return 'Bike';
+  // Check Para Rickshaw / Chingchi BEFORE general Rickshaw
+  if (v.includes('para') || v.includes('chingchi') || v.includes('chanchi') || v.includes('qingqi')) {
+    return 'Para Rickshaw';
+  }
+  if (v.includes('ambulance') || v.includes('medical') || v.includes('emergency')) {
+    return 'Ambulance';
+  }
+  if (v.includes('truck') || v.includes('cargo') || v.includes('loader') || v.includes('dumper')) {
+    return 'Truck';
+  }
+  if (v.includes('bus') || v.includes('coach')) {
+    return 'Bus';
+  }
+  if (v.includes('wagon') || v.includes('hiace') || v.includes('van') || v.includes('apv') || v.includes('grand cabin')) {
+    return 'Wagon';
+  }
+  if (v.includes('auto') || v.includes('rickshaw') || v.includes('rekshwa') || v.includes('cng')) {
+    return 'Auto';
+  }
+  if (v.includes('car') || v.includes('taxi') || v.includes('sedan') || v.includes('cab') || v.includes('city to city')) {
+    return 'Car';
+  }
+  if (v.includes('bike') || v.includes('motor') || v.includes('scooter') || v.includes('moter') || v.includes('cycle')) {
+    return 'Bike';
+  }
+  return 'Bike';
+}
+
+function vehiclesMatch(driverVehicle, requestedVehicle) {
+  return normalizeVehicleType(driverVehicle) === normalizeVehicleType(requestedVehicle);
+}
+
+function displayNameForVehicle(raw) {
+  const key = normalizeVehicleType(raw);
+  return VEHICLE_DISPLAY_NAMES[key] || key;
+}
+
+async function cleanupInvalidTokens(resp, eligibleTokens, tokenToUidMap, { includeOnlineRiders = false } = {}) {
+  if (!resp || resp.failureCount <= 0) return;
+  const batch = db.batch();
+  let invalidCount = 0;
+
+  for (let idx = 0; idx < resp.responses.length; idx++) {
+    const r = resp.responses[idx];
+    if (r.success) continue;
+
+    const errCode = r.error ? r.error.code : 'unknown';
+    const badToken = eligibleTokens[idx];
+    const uid = tokenToUidMap[badToken];
+
+    if (
+      uid &&
+      (errCode === 'messaging/invalid-registration-token' ||
+        errCode === 'messaging/registration-token-not-registered')
+    ) {
+      batch.set(
+        db.collection('users').doc(uid),
+        { fcmToken: admin.firestore.FieldValue.delete() },
+        { merge: true }
+      );
+      if (includeOnlineRiders) {
+        const onlineSnap = await db.collection('online_riders').doc(uid).get();
+        if (onlineSnap.exists) {
+          batch.update(onlineSnap.ref, { fcmToken: admin.firestore.FieldValue.delete() });
+        }
+      }
+      invalidCount++;
+    }
+  }
+
+  if (invalidCount > 0) {
+    await batch.commit();
+    console.log(`[FCM] Cleaned up ${invalidCount} invalid FCM tokens from Firestore.`);
+  }
+}
+
 /**
  * Calculates Haversine distance between two GPS coordinates in kilometers
  */
@@ -50,7 +140,9 @@ exports.onRideCreated = functions.firestore
       return null;
     }
 
-    console.log(`[onRideCreated] Processing dispatch for Ride ${rideId} at pickup (${pickupLat}, ${pickupLng})`);
+    const reqVehicleKey = normalizeVehicleType(rideData.requestedVehicleType);
+    const reqVehicleLabel = displayNameForVehicle(reqVehicleKey);
+    console.log(`[onRideCreated] Processing ${reqVehicleLabel} (${reqVehicleKey}) dispatch for Ride ${rideId} at pickup (${pickupLat}, ${pickupLng})`);
 
     try {
       // 1. Fetch all online riders from online_riders collection
@@ -77,6 +169,10 @@ exports.onRideCreated = functions.firestore
         // Check if rider is currently on an active trip
         if (data.isOnTrip === true) {
           console.log(`[onRideCreated] Rider ${uid} is currently on an active trip. Skipping.`);
+          continue;
+        }
+
+        if (data.vehicleType && !vehiclesMatch(data.vehicleType, reqVehicleKey)) {
           continue;
         }
 
@@ -108,12 +204,21 @@ exports.onRideCreated = functions.firestore
         if (!userDoc.exists) continue;
 
         const userData = userDoc.data();
+        if (userData.role !== 'rider') {
+          console.log(`[onRideCreated] User ${uid} is not a rider (role=${userData.role}). Skipping.`);
+          continue;
+        }
         if (userData.isSuspended === true) {
           console.log(`[onRideCreated] Rider ${uid} is suspended. Skipping.`);
           continue;
         }
         if (userData.isApproved === false) {
           console.log(`[onRideCreated] Rider ${uid} is not approved. Skipping.`);
+          continue;
+        }
+
+        const driverVehicle = data.vehicleType || userData.vehicleType || 'Bike';
+        if (!vehiclesMatch(driverVehicle, reqVehicleKey)) {
           continue;
         }
 
@@ -128,7 +233,7 @@ exports.onRideCreated = functions.firestore
         }
       }
 
-      console.log(`[onRideCreated] Found ${eligibleTokens.length} eligible online riders for Ride ${rideId}.`);
+      console.log(`[onRideCreated] Found ${eligibleTokens.length} eligible ${reqVehicleKey} online riders for Ride ${rideId}.`);
 
       if (eligibleTokens.length === 0) {
         return null;
@@ -145,6 +250,8 @@ exports.onRideCreated = functions.firestore
       const payloadData = {
         type: 'NEW_RIDE_REQUEST',
         ride_request_id: String(rideId),
+        vehicle_type: reqVehicleKey,
+        vehicle_label: reqVehicleLabel,
         pickup_address: pickupAddress,
         drop_address: dropAddress,
         pickup_latitude: String(pickupLat),
@@ -158,9 +265,12 @@ exports.onRideCreated = functions.firestore
         expires_at: expiresAt,
       };
 
+      const notifTitle = `NEW ${reqVehicleLabel.toUpperCase()} REQUEST! (PKR ${estimatedFare})`;
+      const notifBody = `${reqVehicleLabel} • Pickup: ${pickupAddress} • PKR ${estimatedFare} (Cash) • Tap to accept`;
+
       const notificationPayload = {
-        title: `NEW RIDE REQUEST! (PKR ${estimatedFare})`,
-        body: `Pickup: ${pickupAddress} • PKR ${estimatedFare} (Cash) • Tap to accept`,
+        title: notifTitle,
+        body: notifBody,
       };
 
       // Both notification + data payload:
@@ -177,8 +287,8 @@ exports.onRideCreated = functions.firestore
             channelId: 'shango_ride_requests_v2',
             sound: 'ride_request',
             tag: `ride_${rideId}`,
-            title: `NEW RIDE REQUEST! (PKR ${estimatedFare})`,
-            body: `Pickup: ${pickupAddress} • PKR ${estimatedFare} (Cash) • Tap to accept`,
+            title: notifTitle,
+            body: notifBody,
             icon: 'ic_launcher',
             color: '#F4C20D',
             clickAction: 'FLUTTER_NOTIFICATION_CLICK',
@@ -193,40 +303,7 @@ exports.onRideCreated = functions.firestore
       console.log(`[onRideCreated] FCM Multicast for Ride ${rideId}: ${response.successCount} succeeded, ${response.failureCount} failed.`);
 
       // 5. Handle invalid or expired FCM tokens (cleanup from Firestore)
-      if (response.failureCount > 0) {
-        const batch = db.batch();
-        let invalidCount = 0;
-
-        response.responses.forEach((resp, idx) => {
-          if (!resp.success) {
-            const errCode = resp.error ? resp.error.code : 'unknown';
-            const badToken = eligibleTokens[idx];
-            const uid = tokenToUidMap[badToken];
-
-            console.warn(`[onRideCreated] FCM failure for rider ${uid} (token: ${badToken.slice(0, 10)}...): ${errCode}`);
-
-            if (
-              errCode === 'messaging/invalid-registration-token' ||
-              errCode === 'messaging/registration-token-not-registered'
-            ) {
-              if (uid) {
-                batch.update(db.collection('users').doc(uid), {
-                  fcmToken: admin.firestore.FieldValue.delete(),
-                });
-                batch.update(db.collection('online_riders').doc(uid), {
-                  fcmToken: admin.firestore.FieldValue.delete(),
-                });
-                invalidCount++;
-              }
-            }
-          }
-        });
-
-        if (invalidCount > 0) {
-          await batch.commit();
-          console.log(`[onRideCreated] Cleaned up ${invalidCount} invalid FCM tokens from Firestore.`);
-        }
-      }
+      await cleanupInvalidTokens(response, eligibleTokens, tokenToUidMap, { includeOnlineRiders: true });
 
       // Record dispatched riders in ride document
       await snap.ref.update({
@@ -483,6 +560,98 @@ exports.cleanupExpiredRides = functions.pubsub
       return null;
     } catch (err) {
       console.error('[cleanupExpiredRides] Error during cleanup:', err);
+      return null;
+    }
+  });
+
+/**
+ * 5. TRIGGER: On New Notification Document Created (`notifications/{notifId}`)
+ * Sends high-priority FCM push notifications to Admins (e.g. City-to-City booking)
+ * and individual Drivers/Passengers (e.g. Trip Assigned, Fare Set, Trip Confirmed).
+ */
+exports.onNotificationCreated = functions.firestore
+  .document('notifications/{notifId}')
+  .onCreate(async (snap, context) => {
+    const notifId = context.params.notifId;
+    const data = snap.data();
+    if (!data || data.pushSent === true || data.isRead === true) return null;
+
+    try {
+      const tokens = [];
+      const tokenToUidMap = {};
+
+      const addToken = (uid, token) => {
+        if (token && typeof token === 'string' && token.length > 20 && !tokens.includes(token)) {
+          tokens.push(token);
+          tokenToUidMap[token] = uid;
+        }
+      };
+
+      const isAdminTarget = data.recipientRole === 'admin' || data.recipientUid === 'admin';
+      if (isAdminTarget) {
+        const [isAdminSnap, roleAdminSnap] = await Promise.all([
+          db.collection('users').where('isAdmin', '==', true).get(),
+          db.collection('users').where('role', '==', 'admin').get(),
+        ]);
+        for (const doc of [...isAdminSnap.docs, ...roleAdminSnap.docs]) {
+          const uData = doc.data() || {};
+          if (uData.isSuspended === true) continue;
+          addToken(doc.id, uData.fcmToken);
+        }
+      } else if (data.recipientUid) {
+        const userSnap = await db.collection('users').doc(String(data.recipientUid)).get();
+        if (userSnap.exists) {
+          const uData = userSnap.data() || {};
+          if (uData.isSuspended !== true) {
+            addToken(userSnap.id, uData.fcmToken);
+          }
+        }
+      }
+
+      if (tokens.length === 0) return null;
+
+      const title = String(data.title || 'ShanGo Alert');
+      const body = String(data.body || '');
+      const payloadData = {
+        type: String(data.type || 'general'),
+        reference_id: String(data.referenceId || ''),
+        referenceId: String(data.referenceId || ''),
+        notification_id: String(notifId),
+        recipient_role: String(data.recipientRole || ''),
+        clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+      };
+
+      const message = {
+        tokens,
+        notification: { title, body },
+        android: {
+          priority: 'high',
+          notification: {
+            channelId: 'shango_high_importance_channel',
+            sound: 'default',
+            tag: `notif_${data.type || 'general'}_${data.referenceId || notifId}`,
+            title,
+            body,
+            icon: 'ic_launcher',
+            color: '#F4C20D',
+            clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+          },
+          data: payloadData,
+        },
+        data: payloadData,
+      };
+
+      const resp = await admin.messaging().sendEachForMulticast(message);
+      await snap.ref.set({
+        pushSent: true,
+        pushSentAt: admin.firestore.FieldValue.serverTimestamp(),
+        pushTokenCount: tokens.length,
+      }, { merge: true });
+
+      await cleanupInvalidTokens(resp, tokens, tokenToUidMap, { includeOnlineRiders: false });
+      return null;
+    } catch (err) {
+      console.error(`[onNotificationCreated] Error for ${notifId}:`, err);
       return null;
     }
   });

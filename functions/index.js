@@ -265,34 +265,15 @@ exports.onRideCreated = functions.firestore
         expires_at: expiresAt,
       };
 
-      const notifTitle = `NEW ${reqVehicleLabel.toUpperCase()} REQUEST! (PKR ${estimatedFare})`;
-      const notifBody = `${reqVehicleLabel} • Pickup: ${pickupAddress} • PKR ${estimatedFare} (Cash) • Tap to accept`;
-
-      const notificationPayload = {
-        title: notifTitle,
-        body: notifBody,
-      };
-
-      // Both notification + data payload:
-      // When the app is closed/killed, Google Play Services system daemon ALWAYS displays the notification,
-      // plays the custom sound 'ride_request', and vibrates on channel 'shango_ride_requests_v2'.
-      // When the app is open, FirebaseMessaging.onMessage handles the custom UI and sound in foreground.
+      // Data-only high-priority payload:
+      // On Android, omitting `notification` ensures Google Play Services wakes up the app's
+      // background Dart handler (`firebaseMessagingBackgroundHandler`) even when closed/locked,
+      // triggering full-screen intent (lock-screen popup), custom sound `ride_request`, and vibration.
       const message = {
         tokens: eligibleTokens,
-        notification: notificationPayload,
         android: {
           priority: 'high',
           ttl: RIDE_TTL_SECONDS * 1000,
-          notification: {
-            channelId: 'shango_ride_requests_v2',
-            sound: 'ride_request',
-            tag: `ride_${rideId}`,
-            title: notifTitle,
-            body: notifBody,
-            icon: 'ic_launcher',
-            color: '#F4C20D',
-            clickAction: 'FLUTTER_NOTIFICATION_CLICK',
-          },
           data: payloadData,
         },
         data: payloadData,

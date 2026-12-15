@@ -14,7 +14,7 @@ import '../screens/rider.dart';
 
 /// Top-level background message handler for FCM (invoked by OS in background and terminated states)
 @pragma('vm:entry-point')
-Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
+Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
     await Firebase.initializeApp();
   } catch (_) {}
@@ -45,31 +45,20 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     final pickup = message.data['pickup_address'] ?? 'Nearby Pickup';
     final drop = message.data['drop_address'] ?? 'Destination';
     final distKm = message.data['distance_km'] ?? '2.0';
+    final vehicle = (message.data['vehicle_label'] ?? message.data['vehicle_type'] ?? 'Ride').toString();
     final notifId = (rideId.hashCode.abs()) % 1000000;
 
-    final androidDetails = AndroidNotificationDetails(
-      NotificationService.rideRequestChannel.id,
-      NotificationService.rideRequestChannel.name,
-      channelDescription: NotificationService.rideRequestChannel.description,
-      importance: Importance.max,
-      priority: Priority.max,
-      playSound: true,
-      sound: RawResourceAndroidNotificationSound('ride_request'),
-      enableVibration: true,
-      vibrationPattern: Int64List.fromList([0, 1000, 500, 1000, 500, 1500]),
-      category: AndroidNotificationCategory.call,
-      fullScreenIntent: true,
-      icon: '@mipmap/ic_launcher',
-      color: const Color(0xFFF4C20D),
-      styleInformation: BigTextStyleInformation(
-        'Pickup: $pickup\nDestination: $drop\nFare: PKR $fare (Cash) • $distKm km\nTap to view and accept.',
-      ),
+    final androidDetails = NotificationService.buildRideRequestAndroidDetails(
+      vehicleLabel: vehicle,
+      pickup: pickup,
+      drop: drop,
+      fare: fare,
+      distanceKm: distKm,
     );
 
-    final vehicle = message.data['vehicle_label'] ?? message.data['vehicle_type'] ?? 'Ride';
     await localNotifications.show(
       notifId,
-      'NEW ${vehicle.toString().toUpperCase()} REQUEST! (PKR $fare)',
+      'NEW ${vehicle.toUpperCase()} REQUEST! (PKR $fare)',
       'A passenger nearby is requesting a $vehicle. Tap to view and accept.',
       NotificationDetails(android: androidDetails),
       payload: 'ride:$rideId',
@@ -123,12 +112,51 @@ class NotificationService {
   StreamSubscription? _liveNotifSub;
   final Set<String> _shownNotificationIds = {};
 
-  /// Check whether the currently authenticated user is an active driver (`role == 'rider'`)
+  static AndroidNotificationDetails buildRideRequestAndroidDetails({
+    required String vehicleLabel,
+    required String pickup,
+    required String drop,
+    required String fare,
+    required String distanceKm,
+  }) {
+    return AndroidNotificationDetails(
+      rideRequestChannel.id,
+      rideRequestChannel.name,
+      channelDescription: rideRequestChannel.description,
+      importance: Importance.max,
+      priority: Priority.max,
+      playSound: true,
+      sound: const RawResourceAndroidNotificationSound('ride_request'),
+      enableVibration: true,
+      vibrationPattern: Int64List.fromList([0, 1000, 500, 1000, 500, 1500]),
+      category: AndroidNotificationCategory.call,
+      visibility: NotificationVisibility.public,
+      fullScreenIntent: true,
+      timeoutAfter: 90000,
+      icon: '@mipmap/ic_launcher',
+      color: const Color(0xFFF4C20D),
+      styleInformation: BigTextStyleInformation(
+        'Vehicle: $vehicleLabel\nPickup: $pickup\nDestination: $drop\nFare: PKR $fare (Cash) • $distanceKm km\nTap to view and accept.',
+      ),
+    );
+  }
+
+  /// Check whether the currently authenticated user is an active driver (`role == 'rider'`).
+  /// Uses a short server timeout with local Firestore cache fallback so Doze/lock-screen
+  /// background isolates do not silently drop ride requests when network wakes slowly.
   static Future<bool> isCurrentUserRider() async {
     try {
       final uid = FirebaseAuth.instance.currentUser?.uid;
       if (uid == null) return false;
-      final snap = await FirebaseFirestore.instance.collection('users').doc(uid).get();
+      final docRef = FirebaseFirestore.instance.collection('users').doc(uid);
+      DocumentSnapshot<Map<String, dynamic>> snap;
+      try {
+        snap = await docRef
+            .get(const GetOptions(source: Source.serverAndCache))
+            .timeout(const Duration(milliseconds: 2500));
+      } catch (_) {
+        snap = await docRef.get(const GetOptions(source: Source.cache));
+      }
       if (!snap.exists) return false;
       final data = snap.data();
       return data?['role'] == 'rider' && data?['isSuspended'] != true;
@@ -139,7 +167,11 @@ class NotificationService {
 
   /// Route user to the appropriate screen based on notification type & referenceId
   static Future<void> navigateByNotificationData({String? type, String? referenceId}) async {
-    final nav = navigatorKey?.currentState;
+    var nav = navigatorKey?.currentState;
+    for (int i = 0; i < 6 && nav == null; i++) {
+      await Future.delayed(const Duration(milliseconds: 350));
+      nav = navigatorKey?.currentState;
+    }
     if (nav == null) return;
 
     final t = (type ?? '').trim();
@@ -308,7 +340,7 @@ class NotificationService {
       });
 
       // 5. Setup top-level background message handler
-      FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
 
       // 6. Monitor Token refresh
       _fcm.onTokenRefresh.listen((newToken) {
@@ -387,23 +419,12 @@ class NotificationService {
     try {
       final notifId = (rideId.hashCode.abs()) % 1000000;
       final vLabel = (vehicleLabel != null && vehicleLabel.isNotEmpty) ? vehicleLabel : 'Ride';
-      final androidDetails = AndroidNotificationDetails(
-        rideRequestChannel.id,
-        rideRequestChannel.name,
-        channelDescription: rideRequestChannel.description,
-        importance: Importance.max,
-        priority: Priority.max,
-        playSound: true,
-        sound: RawResourceAndroidNotificationSound('ride_request'),
-        enableVibration: true,
-        vibrationPattern: Int64List.fromList([0, 1000, 500, 1000, 500, 1500]),
-        category: AndroidNotificationCategory.call,
-        fullScreenIntent: true,
-        icon: '@mipmap/ic_launcher',
-        color: const Color(0xFFF4C20D),
-        styleInformation: BigTextStyleInformation(
-          'Vehicle: $vLabel\nPickup: $pickup\nDestination: $drop\nFare: PKR $fare (Cash) • $distanceKm km\nTap to view and accept.',
-        ),
+      final androidDetails = buildRideRequestAndroidDetails(
+        vehicleLabel: vLabel,
+        pickup: pickup,
+        drop: drop,
+        fare: fare,
+        distanceKm: distanceKm,
       );
       final details = NotificationDetails(
         android: androidDetails,

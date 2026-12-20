@@ -13,7 +13,6 @@ import '../widgets.dart';
 import '../widgets/live_map_view.dart';
 import 'auth.dart';
 import 'complete_profile_screen.dart';
-import 'intercity_screen.dart';
 import 'ride.dart';
 
 
@@ -61,160 +60,144 @@ class _CustomerHomeState extends State<CustomerHome> {
     super.dispose();
   }
 
-  void _openCityToCityForCar(VehicleOptionInfo v) {
-    final hasResolvedPickup = pickup != 'Locating GPS...' &&
-        pickup != 'Detecting city & street...' &&
-        pickup.trim().isNotEmpty;
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => IntercityBookingScreen(
-          initialVehicleKey: v.intercityVehicleKey ?? 'AC Sedan Car',
-          initialPickupAddress: hasResolvedPickup ? pickup : null,
-          initialDropAddress: drop,
-          initialPickupCoordinates: hasResolvedPickup ? pickupLocation : null,
-          initialDropCoordinates: dropLocation,
-        ),
-      ),
-    );
-  }
-
   Widget _buildVehicleSelectorStrip(double distKm) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(bottom: 6),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Choose Vehicle',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: C.black),
-              ),
-              Text(
-                VehicleCatalog.displayNameFor(_selectedVehicleKey),
-                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.grey.shade700),
-              ),
-            ],
-          ),
-        ),
-        SizedBox(
-          height: 98,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            itemCount: VehicleCatalog.allVehicles.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 8),
-            itemBuilder: (context, index) {
-              final v = VehicleCatalog.allVehicles[index];
-              final isSelected = !v.opensIntercity && v.key == _selectedVehicleKey;
-              final matchingCount = _onlineRiderDetails
-                  .where((r) => VehicleCatalog.matches(r.vehicleType, v.key))
-                  .length;
-              final priceLabel = v.opensIntercity
-                  ? 'City to City'
-                  : (dropLocation != null
-                      ? 'PKR ${VehicleCatalog.calculateLocalFare(v.key, distKm, _pricingDoc)}'
-                      : 'From PKR ${VehicleCatalog.getBaseFare(v.key, _pricingDoc).round()}');
-
-              return GestureDetector(
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  if (v.opensIntercity) {
-                    _openCityToCityForCar(v);
-                  } else {
-                    setState(() => _selectedVehicleKey = v.key);
-                  }
-                },
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
-                  width: 96,
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: isSelected
-                        ? C.yellow.withValues(alpha: 0.25)
-                        : (v.opensIntercity ? const Color(0xFFFFFBEB) : const Color(0xFFF9FAFB)),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: isSelected
-                          ? C.black
-                          : (v.opensIntercity ? Colors.amber.shade400 : Colors.grey.shade300),
-                      width: isSelected ? 2 : 1,
+    final selectedVehicle = VehicleCatalog.byKey(_selectedVehicleKey);
+    return Container(
+      height: 50,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: C.yellow.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.amber.shade400, width: 1.2),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: selectedVehicle.key,
+          isExpanded: true,
+          itemHeight: 58,
+          borderRadius: BorderRadius.circular(14),
+          icon: const Icon(Icons.keyboard_arrow_down_rounded, color: C.black, size: 22),
+          dropdownColor: Colors.white,
+          selectedItemBuilder: (context) {
+            return VehicleCatalog.localVehicles.map((v) {
+              final priceLabel = dropLocation != null
+                  ? 'PKR ${VehicleCatalog.calculateLocalFare(v.key, distKm, _pricingDoc)}'
+                  : 'From PKR ${VehicleCatalog.getBaseFare(v.key, _pricingDoc).round()}';
+              return Row(
+                children: [
+                  SizedBox(
+                    width: 34,
+                    height: 34,
+                    child: Image.asset(
+                      v.imageAsset,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, size: 22, color: C.black),
                     ),
                   ),
-                  child: Stack(
-                    children: [
-                      if (!v.opensIntercity && matchingCount > 0)
-                        Positioned(
-                          top: 0,
-                          right: 0,
-                          child: Container(
-                            width: 8,
-                            height: 8,
-                            decoration: const BoxDecoration(
-                              color: Color(0xFF10B981),
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                        ),
-                      if (v.opensIntercity)
-                        Positioned(
-                          top: 0,
-                          right: 0,
-                          child: Icon(Icons.open_in_new, size: 12, color: Colors.amber.shade900),
-                        ),
-                      Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          SizedBox(
-                            height: 42,
-                            width: 68,
-                            child: Image.asset(
-                              v.imageAsset,
-                              fit: BoxFit.contain,
-                              errorBuilder: (_, __, ___) => Icon(
-                                v.fallbackIcon,
-                                size: 30,
-                                color: C.black,
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      v.displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: C.black),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      priceLabel,
+                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: C.black),
+                    ),
+                  ),
+                ],
+              );
+            }).toList();
+          },
+          items: VehicleCatalog.localVehicles.map((v) {
+            final matchingCount = _onlineRiderDetails
+                .where((r) => VehicleCatalog.matches(r.vehicleType, v.key))
+                .length;
+            final priceLabel = dropLocation != null
+                ? 'PKR ${VehicleCatalog.calculateLocalFare(v.key, distKm, _pricingDoc)}'
+                : 'From PKR ${VehicleCatalog.getBaseFare(v.key, _pricingDoc).round()}';
+
+            return DropdownMenuItem<String>(
+              value: v.key,
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 34,
+                    height: 34,
+                    child: Image.asset(
+                      v.imageAsset,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, size: 22, color: C.black),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                v.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: C.black),
                               ),
                             ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            v.shortName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: isSelected ? FontWeight.w800 : FontWeight.w700,
-                              color: C.black,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            priceLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w800,
-                              color: v.opensIntercity
-                                  ? Colors.amber.shade900
-                                  : (isSelected ? C.black : Colors.grey.shade700),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
+                            if (matchingCount > 0) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: const BoxDecoration(
+                                  color: Color(0xFF10B981),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        Text(
+                          v.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 10.5, color: Colors.grey.shade600),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              );
-            },
-          ),
+                  const SizedBox(width: 8),
+                  Text(
+                    priceLabel,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w800,
+                      color: C.black,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }).toList(),
+          onChanged: (val) {
+            if (val == null) return;
+            HapticFeedback.selectionClick();
+            setState(() => _selectedVehicleKey = VehicleCatalog.normalizeKey(val));
+          },
         ),
-      ],
+      ),
     );
   }
 
@@ -392,7 +375,7 @@ class _CustomerHomeState extends State<CustomerHome> {
                                 const Icon(Icons.check_circle, color: Colors.white, size: 18),
                                 const SizedBox(width: 8),
                                 Expanded(
-                                  child: Text('📍 ${isDropLocation ? "Destination" : "Pickup"} resolved: ${result.name} (${result.location.latitude.toStringAsFixed(4)}, ${result.location.longitude.toStringAsFixed(4)})'),
+                                  child: Text('📍 ${isDropLocation ? "Destination" : "Pickup"} resolved: ${result.name}'),
                                 ),
                               ],
                             ),
@@ -477,78 +460,44 @@ class _CustomerHomeState extends State<CustomerHome> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const OfflineBanner(),
-                Padding(
-                  padding: const EdgeInsets.only(top: 8, left: 16, right: 70),
-                  child: dropLocation == null
-                      ? InkWell(
-                          onTap: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => const IntercityBookingScreen()),
-                            );
-                          },
-                          borderRadius: BorderRadius.circular(16),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: C.black,
-                              borderRadius: BorderRadius.circular(16),
-                              boxShadow: const [
-                                BoxShadow(color: Colors.black26, blurRadius: 6, offset: Offset(0, 2)),
-                              ],
-                            ),
-                            child: const Row(
+                if (dropLocation != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8, left: 16, right: 70),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: C.black,
+                        borderRadius: BorderRadius.circular(16),
+                        boxShadow: const [
+                          BoxShadow(color: Colors.black26, blurRadius: 8, offset: Offset(0, 3)),
+                        ],
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(selectedVehicle.fallbackIcon, color: C.yellow, size: 24),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(Icons.airport_shuttle, color: C.yellow, size: 20),
-                                SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    'City to City (Bannu ⇄ Peshawar ⇄ Isb)',
-                                    style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
+                                Text(
+                                  _calculatingRoute ? 'Calculating route...' : '${selectedVehicle.displayName} • Trip Overview',
+                                  style: const TextStyle(color: Colors.white70, fontSize: 12),
                                 ),
-                                Icon(Icons.arrow_forward_ios, color: C.yellow, size: 12),
+                                Text(
+                                  _calculatingRoute
+                                      ? 'Please wait'
+                                      : '${LocationService.formatDistance(distMeters)}  •  ${LocationService.formatDuration(durationSecs)}',
+                                  style: const TextStyle(color: C.yellow, fontWeight: FontWeight.w800, fontSize: 15),
+                                ),
                               ],
                             ),
                           ),
-                        )
-                      : Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                          decoration: BoxDecoration(
-                            color: C.black,
-                            borderRadius: BorderRadius.circular(16),
-                            boxShadow: const [
-                              BoxShadow(color: Colors.black26, blurRadius: 8, offset: Offset(0, 3)),
-                            ],
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(selectedVehicle.fallbackIcon, color: C.yellow, size: 24),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      _calculatingRoute ? 'Calculating route...' : '${selectedVehicle.displayName} • Trip Overview',
-                                      style: const TextStyle(color: Colors.white70, fontSize: 12),
-                                    ),
-                                    Text(
-                                      _calculatingRoute
-                                          ? 'Please wait'
-                                          : '${LocationService.formatDistance(distMeters)}  •  ${LocationService.formatDuration(durationSecs)}',
-                                      style: const TextStyle(color: C.yellow, fontWeight: FontWeight.w800, fontSize: 15),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                ),
+                        ],
+                      ),
+                    ),
+                  ),
 
                 // Live Nearby Drivers Indicator Capsule (filtered by selected vehicle)
                 Padding(
@@ -724,161 +673,273 @@ class _CustomerHomeState extends State<CustomerHome> {
 
   void _showFare(BuildContext context, double distMeters, double durationSecs, int fare, double distKm) {
     final selectedVehicle = VehicleCatalog.byKey(_selectedVehicleKey);
+    int offeredFare = fare;
+    final offerCtrl = TextEditingController(text: fare.toString());
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (bottomSheetContext) => Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('Ride summary', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: C.yellow.withValues(alpha: 0.18),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: C.yellow),
-              ),
-              child: Row(
+      builder: (bottomSheetContext) => StatefulBuilder(
+        builder: (modalCtx, setModalState) {
+          void adjustOffer(int delta) {
+            final next = (offeredFare + delta).clamp(50, 50000);
+            setModalState(() {
+              offeredFare = next;
+              offerCtrl.text = next.toString();
+            });
+          }
+
+          return Padding(
+            padding: EdgeInsets.fromLTRB(
+              24,
+              24,
+              24,
+              24 + MediaQuery.of(modalCtx).viewInsets.bottom,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: Image.asset(
-                      selectedVehicle.imageAsset,
-                      fit: BoxFit.contain,
-                      errorBuilder: (_, __, ___) => Icon(selectedVehicle.fallbackIcon, size: 32, color: C.black),
+                  const Text('Ride summary', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: C.yellow.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: C.yellow),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                    child: Row(
                       children: [
-                        Text(
-                          selectedVehicle.displayName,
-                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: C.black),
+                        SizedBox(
+                          width: 48,
+                          height: 48,
+                          child: Image.asset(
+                            selectedVehicle.imageAsset,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, __, ___) => Icon(selectedVehicle.fallbackIcon, size: 32, color: C.black),
+                          ),
                         ),
-                        Text(
-                          selectedVehicle.subtitle,
-                          style: const TextStyle(fontSize: 11.5, color: Colors.black54),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                selectedVehicle.displayName,
+                                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: C.black),
+                              ),
+                              Text(
+                                selectedVehicle.subtitle,
+                                style: const TextStyle(fontSize: 11.5, color: Colors.black54),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              'PKR $offeredFare',
+                              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: C.black),
+                            ),
+                            Text(
+                              'Rec: PKR $fare',
+                              style: const TextStyle(fontSize: 11, color: Colors.black54),
+                            ),
+                          ],
                         ),
                       ],
                     ),
                   ),
-                  Text(
-                    'PKR $fare',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: C.black),
+                  const SizedBox(height: 12),
+                  Text('$pickup  →  $drop', style: const TextStyle(color: Colors.black54)),
+                  const Divider(height: 20),
+                  _Row('Vehicle', selectedVehicle.displayName),
+                  _Row('Distance', LocationService.formatDistance(distMeters)),
+                  _Row('Estimated travel time', LocationService.formatDuration(durationSecs)),
+                  const _Row('Payment method', 'Cash'),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Your Offer Fare (PKR)',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: C.black),
                   ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      _OfferStepBtn(label: '-50', onTap: () => adjustOffer(-50)),
+                      const SizedBox(width: 6),
+                      _OfferStepBtn(label: '-20', onTap: () => adjustOffer(-20)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: offerCtrl,
+                          keyboardType: TextInputType.number,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                          decoration: InputDecoration(
+                            prefixText: 'PKR ',
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                            filled: true,
+                            fillColor: C.grey,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                          onChanged: (val) {
+                            final parsed = int.tryParse(val.trim());
+                            if (parsed != null && parsed >= 50) {
+                              setModalState(() => offeredFare = parsed);
+                            }
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _OfferStepBtn(label: '+20', onTap: () => adjustOffer(20)),
+                      const SizedBox(width: 6),
+                      _OfferStepBtn(label: '+50', onTap: () => adjustOffer(50)),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  PrimaryButton('Request ${selectedVehicle.shortName} (PKR $offeredFare)', onTap: () async {
+                    final parsedFinal = int.tryParse(offerCtrl.text.trim()) ?? offeredFare;
+                    final finalOffer = parsedFinal.clamp(50, 50000);
+                    final nav = Navigator.of(context);
+                    final messenger = ScaffoldMessenger.of(context);
+
+                    // 1. If not logged in, prompt user to Login/Signup before requesting
+                    var user = FirebaseAuth.instance.currentUser;
+                    if (user == null) {
+                      final didLogin = await nav.push<bool>(
+                        MaterialPageRoute(builder: (_) => const LoginScreen(asModal: true)),
+                      );
+                      if (didLogin != true) return;
+                      user = FirebaseAuth.instance.currentUser;
+                    }
+
+                    // 2. Ensure profile details (phone number) are completed
+                    final authUser = user;
+                    if (authUser != null) {
+                      final authService = AuthService();
+                      final data = await authService.getUserData(authUser.uid);
+
+                      // Check if passenger account is suspended
+                      if (data?['isSuspended'] == true) {
+                        if (context.mounted) {
+                          messenger.showSnackBar(
+                            const SnackBar(
+                              content: Text('Your account has been suspended by Admin. Please contact helpline.'),
+                              backgroundColor: Colors.red,
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
+                        }
+                        return;
+                      }
+
+                      if (!AuthService.isProfileComplete(data)) {
+                        final didComplete = await nav.push<bool>(
+                          MaterialPageRoute(
+                            builder: (_) => CompleteProfileScreen(
+                              uid: authUser.uid,
+                              initialName: authUser.displayName,
+                              initialEmail: authUser.email,
+                              initialPhone: authUser.phoneNumber,
+                              asModal: true,
+                            ),
+                          ),
+                        );
+                        if (didComplete != true) return;
+                      }
+                    }
+
+                    if (!context.mounted) return;
+                    Navigator.pop(bottomSheetContext);
+                    try {
+                      final curUser = FirebaseAuth.instance.currentUser;
+                      final authService = AuthService();
+                      final userData = curUser != null ? await authService.getUserData(curUser.uid) : null;
+                      final custName = userData?['name'] ?? curUser?.displayName ?? 'Customer';
+                      final custPhone = userData?['phone'] ?? curUser?.phoneNumber ?? '';
+
+                      String resolvedPickup = pickup;
+                      if (LocationService.isPlaceholderOrRawCoords(resolvedPickup)) {
+                        resolvedPickup = await LocationService.getAddressFromCoordinates(pickupLocation);
+                        if (mounted) setState(() => pickup = resolvedPickup);
+                      }
+                      String resolvedDrop = drop!;
+                      if (LocationService.isPlaceholderOrRawCoords(resolvedDrop)) {
+                        resolvedDrop = await LocationService.getAddressFromCoordinates(dropLocation!);
+                        if (mounted) setState(() => drop = resolvedDrop);
+                      }
+
+                      final rideId = await _rideService.requestRide(
+                        customerId: curUser?.uid ?? 'guest_cust',
+                        customerName: custName,
+                        customerPhone: custPhone,
+                        pickupAddress: resolvedPickup,
+                        dropAddress: resolvedDrop,
+                        pickupLocation: pickupLocation,
+                        dropLocation: dropLocation!,
+                        estimatedFare: finalOffer.toDouble(),
+                        distanceKm: distKm,
+                        requestedVehicleType: _selectedVehicleKey,
+                      );
+                      if (mounted) {
+                        nav.push(
+                          MaterialPageRoute(
+                            builder: (_) => SearchingScreen(
+                              rideId: rideId,
+                              vehicleKey: _selectedVehicleKey,
+                              offeredFare: finalOffer.toDouble(),
+                            ),
+                          ),
+                        );
+                      }
+                    } catch (e) {
+                      if (mounted) {
+                        messenger.showSnackBar(
+                          SnackBar(
+                            content: Text('Firebase error: $e'),
+                            backgroundColor: Colors.red.shade800,
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                      }
+                    }
+                  }),
                 ],
               ),
             ),
-            const SizedBox(height: 12),
-            Text('$pickup  →  $drop', style: const TextStyle(color: Colors.black54)),
-            const Divider(height: 24),
-            _Row('Vehicle', selectedVehicle.displayName),
-            _Row('Distance', LocationService.formatDistance(distMeters)),
-            _Row('Estimated travel time', LocationService.formatDuration(durationSecs)),
-            _Row('Estimated fare', 'PKR $fare'),
-            const _Row('Payment method', 'Cash'),
-            const SizedBox(height: 20),
-            PrimaryButton('Request ${selectedVehicle.shortName}', onTap: () async {
-              final nav = Navigator.of(context);
-              final messenger = ScaffoldMessenger.of(context);
+          );
+        },
+      ),
+    );
+  }
+}
 
-              // 1. If not logged in, prompt user to Login/Signup before requesting
-              var user = FirebaseAuth.instance.currentUser;
-              if (user == null) {
-                final didLogin = await nav.push<bool>(
-                  MaterialPageRoute(builder: (_) => const LoginScreen(asModal: true)),
-                );
-                if (didLogin != true) return;
-                user = FirebaseAuth.instance.currentUser;
-              }
+class _OfferStepBtn extends StatelessWidget {
+  final String label;
+  final VoidCallback onTap;
+  const _OfferStepBtn({required this.label, required this.onTap});
 
-              // 2. Ensure profile details (phone number) are completed
-              final authUser = user;
-              if (authUser != null) {
-                final authService = AuthService();
-                final data = await authService.getUserData(authUser.uid);
-
-                // Check if passenger account is suspended
-                if (data?['isSuspended'] == true) {
-                  if (context.mounted) {
-                    messenger.showSnackBar(
-                      const SnackBar(
-                        content: Text('Your account has been suspended by Admin. Please contact helpline.'),
-                        backgroundColor: Colors.red,
-                        behavior: SnackBarBehavior.floating,
-                      ),
-                    );
-                  }
-                  return;
-                }
-
-                if (!AuthService.isProfileComplete(data)) {
-                  final didComplete = await nav.push<bool>(
-                    MaterialPageRoute(
-                      builder: (_) => CompleteProfileScreen(
-                        uid: authUser.uid,
-                        initialName: authUser.displayName,
-                        initialEmail: authUser.email,
-                        initialPhone: authUser.phoneNumber,
-                        asModal: true,
-                      ),
-                    ),
-                  );
-                  if (didComplete != true) return;
-                }
-              }
-
-              if (!context.mounted) return;
-              Navigator.pop(bottomSheetContext);
-              try {
-                final curUser = FirebaseAuth.instance.currentUser;
-                final authService = AuthService();
-                final userData = curUser != null ? await authService.getUserData(curUser.uid) : null;
-                final custName = userData?['name'] ?? curUser?.displayName ?? 'Customer';
-                final custPhone = userData?['phone'] ?? curUser?.phoneNumber ?? '';
-
-                final rideId = await _rideService.requestRide(
-                  customerId: curUser?.uid ?? 'guest_cust',
-                  customerName: custName,
-                  customerPhone: custPhone,
-                  pickupAddress: pickup,
-                  dropAddress: drop!,
-                  pickupLocation: pickupLocation,
-                  dropLocation: dropLocation!,
-                  estimatedFare: fare.toDouble(),
-                  distanceKm: distKm,
-                  requestedVehicleType: _selectedVehicleKey,
-                );
-                if (mounted) {
-                  nav.push(
-                    MaterialPageRoute(
-                      builder: (_) => SearchingScreen(
-                        rideId: rideId,
-                        vehicleKey: _selectedVehicleKey,
-                      ),
-                    ),
-                  );
-                }
-              } catch (e) {
-                if (mounted) {
-                  messenger.showSnackBar(
-                    SnackBar(
-                      content: Text('Firebase error: $e'),
-                      backgroundColor: Colors.red.shade800,
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                }
-              }
-            }),
-          ],
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        decoration: BoxDecoration(
+          color: C.black,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          label,
+          style: const TextStyle(color: C.white, fontWeight: FontWeight.w800, fontSize: 12),
         ),
       ),
     );
@@ -1119,7 +1180,7 @@ class _SearchLocationScreenState extends State<SearchLocationScreen> {
                                 const Icon(Icons.check_circle, color: Colors.white, size: 18),
                                 const SizedBox(width: 8),
                                 Expanded(
-                                  child: Text('📍 Location resolved: ${result.name} (${result.location.latitude.toStringAsFixed(4)}, ${result.location.longitude.toStringAsFixed(4)})'),
+                                  child: Text('📍 Location resolved: ${result.name}'),
                                 ),
                               ],
                             ),
@@ -1360,9 +1421,9 @@ class _SearchLocationScreenState extends State<SearchLocationScreen> {
                             style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: Colors.black87),
                           ),
                           subtitle: Text(
-                            (widget.currentAddress != null && !widget.currentAddress!.contains('Locating'))
+                            (widget.currentAddress != null && !LocationService.isPlaceholderOrRawCoords(widget.currentAddress))
                                 ? widget.currentAddress!
-                                : 'Existing GPS Location (${widget.currentPickup!.latitude.toStringAsFixed(4)}, ${widget.currentPickup!.longitude.toStringAsFixed(4)})',
+                                : LocationService.nearestCityLabel(widget.currentPickup!),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(color: Colors.grey.shade600, fontSize: 12.5),
@@ -1620,10 +1681,12 @@ class _SearchLocationScreenState extends State<SearchLocationScreen> {
 class SearchingScreen extends StatefulWidget {
   final String rideId;
   final String vehicleKey;
+  final double offeredFare;
   const SearchingScreen({
     super.key,
     required this.rideId,
     this.vehicleKey = 'Bike',
+    this.offeredFare = 0,
   });
 
   @override
@@ -1633,14 +1696,46 @@ class SearchingScreen extends StatefulWidget {
 class _SearchingScreenState extends State<SearchingScreen> {
   final RideService _rideService = RideService();
   StreamSubscription<RideModel?>? _sub;
-  Timer? _searchTimeoutTimer;
+  Timer? _radiusTicker;
+  int _elapsedSeconds = 0;
+  int _remainingSeconds = 90;
+  late double _currentOffer;
+  bool _updatingOffer = false;
   bool _isAccepted = false;
   bool _isDismissed = false;
+  bool _isAcceptingOffer = false;
+
+  double get _currentRadiusKm {
+    if (_elapsedSeconds < 15) return 1.5;
+    if (_elapsedSeconds < 30) return 3.0;
+    return 5.0;
+  }
+
+  Future<void> _adjustLiveOffer(int delta) async {
+    if (_updatingOffer || _isAccepted || _isDismissed) return;
+    final next = (_currentOffer + delta).clamp(50.0, 50000.0);
+    if (next == _currentOffer) return;
+    setState(() {
+      _currentOffer = next;
+      _updatingOffer = true;
+    });
+    await _rideService.updatePassengerOffer(widget.rideId, next);
+    if (mounted) {
+      setState(() => _updatingOffer = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Updated your offer to PKR ${next.toStringAsFixed(0)}'),
+          duration: const Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
 
   void _safeClose({String? snackBarMessage}) {
     if (_isDismissed) return;
     _isDismissed = true;
-    _searchTimeoutTimer?.cancel();
+    _radiusTicker?.cancel();
     _sub?.cancel();
     if (mounted) {
       if (Navigator.canPop(context)) {
@@ -1661,21 +1756,27 @@ class _SearchingScreenState extends State<SearchingScreen> {
   @override
   void initState() {
     super.initState();
-    // 90-second search timeout: Auto-expire/cancel if no driver accepts
-    _searchTimeoutTimer = Timer(const Duration(seconds: 90), () async {
-      if (!_isAccepted && !_isDismissed && mounted) {
+    _currentOffer = widget.offeredFare > 0 ? widget.offeredFare : 100.0;
+    _radiusTicker = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (!mounted || _isAccepted || _isDismissed) return;
+      if (_remainingSeconds <= 1) {
         await _rideService.cancelRide(widget.rideId);
         _safeClose(
-          snackBarMessage: 'No riders accepted within 90s. Please try requesting again.',
+          snackBarMessage: 'No ride confirmed in time. Please try requesting again.',
         );
+        return;
       }
+      setState(() {
+        _elapsedSeconds++;
+        _remainingSeconds--;
+      });
     });
 
     _sub = _rideService.streamRide(widget.rideId).listen((ride) {
       if (ride != null && (ride.status == 'accepted' || ride.status == 'in_progress')) {
         _isAccepted = true;
         _isDismissed = true;
-        _searchTimeoutTimer?.cancel();
+        _radiusTicker?.cancel();
         _sub?.cancel();
         if (mounted) {
           Navigator.pushReplacement(
@@ -1698,7 +1799,7 @@ class _SearchingScreenState extends State<SearchingScreen> {
   @override
   void dispose() {
     _isDismissed = true;
-    _searchTimeoutTimer?.cancel();
+    _radiusTicker?.cancel();
     _sub?.cancel();
     if (!_isAccepted) {
       // Clean up orphaned requested ride from Firestore if user backed out
@@ -1708,61 +1809,284 @@ class _SearchingScreenState extends State<SearchingScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => PopScope(
-        canPop: true,
-        onPopInvokedWithResult: (didPop, result) {
-          if (didPop) {
-            _isDismissed = true;
-            _searchTimeoutTimer?.cancel();
-            _sub?.cancel();
-            if (!_isAccepted) {
-              _rideService.cancelRide(widget.rideId);
-            }
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) {
+          _isDismissed = true;
+          _radiusTicker?.cancel();
+          _sub?.cancel();
+          if (!_isAccepted) {
+            _rideService.cancelRide(widget.rideId);
           }
-        },
-        child: Scaffold(
-          body: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                const SizedBox(width: 90, height: 90, child: CircularProgressIndicator(color: C.yellow, strokeWidth: 8)),
-                const SizedBox(height: 20),
-                SizedBox(
-                  height: 54,
-                  width: 54,
-                  child: Image.asset(
-                    VehicleCatalog.imageAssetFor(widget.vehicleKey),
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, __, ___) => Icon(VehicleCatalog.iconFor(widget.vehicleKey), size: 40, color: C.black),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Text(
-                  'Finding nearby ${VehicleCatalog.displayNameFor(widget.vehicleKey)}…',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'Sending request only to ${VehicleCatalog.byKey(widget.vehicleKey).shortName} drivers (up to 90s)…',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.black54),
-                ),
-                const SizedBox(height: 40),
-                PrimaryButton(
-                  'Cancel request',
-                  bg: C.black,
-                  fg: C.white,
-                  onTap: () async {
-                    _searchTimeoutTimer?.cancel();
-                    _sub?.cancel();
-                    await _rideService.cancelRide(widget.rideId);
-                    _safeClose(snackBarMessage: 'Ride request was cancelled.');
-                  },
-                ),
-              ]),
+        }
+      },
+      child: Scaffold(
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: StreamBuilder<List<RideOffer>>(
+              stream: _rideService.streamRideOffers(widget.rideId),
+              builder: (context, snapshot) {
+                final offers = snapshot.data ?? [];
+                // Smart timer extension: never expire while active driver offers are on screen
+                if (offers.isNotEmpty && _remainingSeconds < 30 && !_isAccepted && !_isDismissed) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted && _remainingSeconds < 30 && !_isAccepted && !_isDismissed) {
+                      setState(() => _remainingSeconds = 30);
+                    }
+                  });
+                }
+                return Column(
+                  children: [
+                    // Top status bar
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: C.yellow.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: C.yellow),
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              SizedBox(
+                                height: 36,
+                                width: 36,
+                                child: Image.asset(
+                                  VehicleCatalog.imageAssetFor(widget.vehicleKey),
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (_, __, ___) =>
+                                      Icon(VehicleCatalog.iconFor(widget.vehicleKey), size: 28, color: C.black),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '${VehicleCatalog.displayNameFor(widget.vehicleKey)} • Your Offer: PKR ${_currentOffer.toStringAsFixed(0)}',
+                                      style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5),
+                                    ),
+                                    Text(
+                                      'Scanning within ${_currentRadiusKm.toStringAsFixed(1)} km (max 5.0 km) • ${_remainingSeconds}s left',
+                                      style: const TextStyle(fontSize: 12, color: Colors.black54),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              const Text(
+                                'Adjust Offer:',
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.black87),
+                              ),
+                              const SizedBox(width: 8),
+                              _OfferStepBtn(label: '-20', onTap: () => _adjustLiveOffer(-20)),
+                              const SizedBox(width: 6),
+                              _OfferStepBtn(label: '+20', onTap: () => _adjustLiveOffer(20)),
+                              const SizedBox(width: 6),
+                              _OfferStepBtn(label: '+50', onTap: () => _adjustLiveOffer(50)),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    if (offers.isEmpty) ...[
+                      const Spacer(),
+                      const SizedBox(
+                        width: 86,
+                        height: 86,
+                        child: CircularProgressIndicator(color: C.yellow, strokeWidth: 8),
+                      ),
+                      const SizedBox(height: 20),
+                      Text(
+                        'Finding nearby ${VehicleCatalog.displayNameFor(widget.vehicleKey)}…',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Sending to nearest drivers first (${_currentRadiusKm.toStringAsFixed(1)} km → 5.0 km).\nDriver fare offers will appear here.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.black54, fontSize: 13),
+                      ),
+                      const Spacer(),
+                    ] else ...[
+                      Row(
+                        children: [
+                          Text(
+                            'Driver Offers (${offers.length})',
+                            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                          ),
+                          const Spacer(),
+                          const Text(
+                            'Tap Accept to confirm driver',
+                            style: TextStyle(fontSize: 12, color: Colors.black54),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: ListView.separated(
+                          itemCount: offers.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 10),
+                          itemBuilder: (context, index) {
+                            final offer = offers[index];
+                            final isAtOrBelowOffer = offer.offeredFare <= offer.passengerFare;
+                            return Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(
+                                  color: isAtOrBelowOffer ? Colors.green.shade400 : Colors.orange.shade300,
+                                  width: 1.5,
+                                ),
+                                boxShadow: const [
+                                  BoxShadow(color: Colors.black12, blurRadius: 8, offset: Offset(0, 3)),
+                                ],
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      CircleAvatar(
+                                        radius: 20,
+                                        backgroundColor: C.yellow,
+                                        child: Text(
+                                          offer.riderName.isNotEmpty ? offer.riderName[0].toUpperCase() : 'D',
+                                          style: const TextStyle(fontWeight: FontWeight.w900, color: C.black),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    offer.riderName,
+                                                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+                                                    overflow: TextOverflow.ellipsis,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 6),
+                                                const Icon(Icons.star, size: 15, color: Colors.amber),
+                                                Text(
+                                                  offer.rating.toStringAsFixed(1),
+                                                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+                                                ),
+                                              ],
+                                            ),
+                                            Text(
+                                              '${offer.vehicleModel}${offer.plateNumber.isNotEmpty ? " • ${offer.plateNumber}" : ""} • ${offer.distanceToPickupKm.toStringAsFixed(1)} km away',
+                                              style: const TextStyle(fontSize: 12, color: Colors.black54),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                        decoration: BoxDecoration(
+                                          color: isAtOrBelowOffer ? Colors.green.shade50 : Colors.orange.shade50,
+                                          borderRadius: BorderRadius.circular(10),
+                                        ),
+                                        child: Text(
+                                          'PKR ${offer.offeredFare.toStringAsFixed(0)}',
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w900,
+                                            fontSize: 16,
+                                            color: isAtOrBelowOffer ? Colors.green.shade800 : Colors.orange.shade900,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: OutlinedButton(
+                                          onPressed: _isAcceptingOffer
+                                              ? null
+                                              : () => _rideService.declineRideOffer(widget.rideId, offer.riderId),
+                                          style: OutlinedButton.styleFrom(
+                                            foregroundColor: Colors.red.shade700,
+                                            side: BorderSide(color: Colors.red.shade300),
+                                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                          ),
+                                          child: const Text('Decline', style: TextStyle(fontWeight: FontWeight.w700)),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        flex: 2,
+                                        child: ElevatedButton(
+                                          onPressed: _isAcceptingOffer
+                                              ? null
+                                              : () async {
+                                                  final messenger = ScaffoldMessenger.of(context);
+                                                  setState(() => _isAcceptingOffer = true);
+                                                  final ok = await _rideService.acceptDriverOffer(
+                                                    rideId: widget.rideId,
+                                                    offer: offer,
+                                                  );
+                                                  if (!ok && mounted) {
+                                                    setState(() => _isAcceptingOffer = false);
+                                                    messenger.showSnackBar(
+                                                      const SnackBar(
+                                                        content: Text('Could not accept offer. Please try another driver.'),
+                                                      ),
+                                                    );
+                                                  }
+                                                },
+                                          style: ElevatedButton.styleFrom(
+                                            backgroundColor: Colors.green.shade600,
+                                            foregroundColor: Colors.white,
+                                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                          ),
+                                          child: const Text('Accept Driver', style: TextStyle(fontWeight: FontWeight.w800)),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    PrimaryButton(
+                      'Cancel request',
+                      bg: C.black,
+                      fg: C.white,
+                      onTap: () async {
+                        _radiusTicker?.cancel();
+                        _sub?.cancel();
+                        await _rideService.cancelRide(widget.rideId);
+                        _safeClose(snackBarMessage: 'Ride request was cancelled.');
+                      },
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ),
-      );
+      ),
+    );
+  }
 }

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/notification_service.dart';
+import '../services/ride_service.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import 'shell.dart';
@@ -405,80 +406,95 @@ class _CompleteProfileScreenState extends State<CompleteProfileScreen> {
                       borderRadius: BorderRadius.circular(14),
                       border: Border.all(color: const Color(0xFF86EFAC)),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                    child: StreamBuilder<Map<String, dynamic>>(
+                      stream: RideService().streamLocalPricing(),
+                      builder: (context, pricingSnap) {
+                        final commPercent = (pricingSnap.data?['commissionPercent'] as num?)?.toDouble() ?? 15.0;
+                        final payoutPercent = (100.0 - commPercent).clamp(0.0, 100.0);
+                        final commStr = commPercent == commPercent.roundToDouble()
+                            ? '${commPercent.toInt()}%'
+                            : '${commPercent.toStringAsFixed(1)}%';
+                        final payoutStr = payoutPercent == payoutPercent.roundToDouble()
+                            ? '${payoutPercent.toInt()}%'
+                            : '${payoutPercent.toStringAsFixed(1)}%';
+                        final exampleKeep = (1000 * (payoutPercent / 100.0)).round();
+
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Container(
-                              padding: const EdgeInsets.all(6),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF166534),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: const Icon(Icons.monetization_on, color: C.yellow, size: 18),
-                            ),
-                            const SizedBox(width: 10),
-                            const Expanded(
-                              child: Text(
-                                'ShanGo Earnings & Commission Policy',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 13,
-                                  color: Color(0xFF166534),
+                            Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(6),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF166534),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Icon(Icons.monetization_on, color: C.yellow, size: 18),
                                 ),
-                              ),
+                                const SizedBox(width: 10),
+                                const Expanded(
+                                  child: Text(
+                                    'ShanGo Earnings & Commission Policy',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 13,
+                                      color: Color(0xFF166534),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(color: const Color(0xFFDCFCE7)),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        const Text('Your Payout', style: TextStyle(fontSize: 10, color: Colors.black54, fontWeight: FontWeight.bold)),
+                                        const SizedBox(height: 2),
+                                        Text('$payoutStr Fare', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Color(0xFF15803D))),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(color: const Color(0xFFDCFCE7)),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        const Text('ShanGo Platform Fee', style: TextStyle(fontSize: 10, color: Colors.black54, fontWeight: FontWeight.bold)),
+                                        const SizedBox(height: 2),
+                                        Text('$commStr Commission', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Color(0xFFB45309))),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              '• Example: On a PKR 1,000 trip, you keep PKR $exampleKeep net earnings.\n• Transparent pricing with zero hidden deduction fees.',
+                              style: const TextStyle(fontSize: 11, color: Color(0xFF14532D), height: 1.4),
                             ),
                           ],
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(color: const Color(0xFFDCFCE7)),
-                                ),
-                                child: const Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text('Your Payout', style: TextStyle(fontSize: 10, color: Colors.black54, fontWeight: FontWeight.bold)),
-                                    SizedBox(height: 2),
-                                    Text('85% Fare', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Color(0xFF15803D))),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(color: const Color(0xFFDCFCE7)),
-                                ),
-                                child: const Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text('ShanGo Platform Fee', style: TextStyle(fontSize: 10, color: Colors.black54, fontWeight: FontWeight.bold)),
-                                    SizedBox(height: 2),
-                                    Text('15% Commission', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: Color(0xFFB45309))),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        const Text(
-                          '• Example: On a PKR 1,000 trip, you keep PKR 850 net earnings.\n• Transparent pricing with zero hidden deduction fees.',
-                          style: TextStyle(fontSize: 11, color: Color(0xFF14532D), height: 1.4),
-                        ),
-                      ],
+                        );
+                      },
                     ),
                   ),
                 ],

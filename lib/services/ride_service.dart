@@ -138,6 +138,60 @@ class OnlineRiderInfo {
   });
 }
 
+class RideOffer {
+  final String riderId;
+  final String riderName;
+  final String riderPhone;
+  final String vehicleType;
+  final String vehicleModel;
+  final String plateNumber;
+  final LatLng riderLocation;
+  final double distanceToPickupKm;
+  final double offeredFare;
+  final double passengerFare;
+  final double rating;
+  final String status; // 'pending', 'accepted', 'declined', 'closed'
+  final DateTime createdAt;
+
+  const RideOffer({
+    required this.riderId,
+    required this.riderName,
+    required this.riderPhone,
+    required this.vehicleType,
+    required this.vehicleModel,
+    required this.plateNumber,
+    required this.riderLocation,
+    required this.distanceToPickupKm,
+    required this.offeredFare,
+    required this.passengerFare,
+    required this.rating,
+    required this.status,
+    required this.createdAt,
+  });
+
+  factory RideOffer.fromFirestore(DocumentSnapshot doc) {
+    final data = (doc.data() as Map<String, dynamic>?) ?? {};
+    return RideOffer(
+      riderId: data['riderId'] ?? doc.id,
+      riderName: data['riderName'] ?? 'Driver',
+      riderPhone: data['riderPhone'] ?? '',
+      vehicleType: data['vehicleType'] ?? 'Bike',
+      vehicleModel: data['vehicleModel'] ?? '',
+      plateNumber: data['plateNumber'] ?? '',
+      riderLocation: LatLng(
+        (data['riderLat'] as num?)?.toDouble() ?? 32.9861,
+        (data['riderLng'] as num?)?.toDouble() ?? 70.6042,
+      ),
+      distanceToPickupKm: (data['distanceToPickupKm'] as num?)?.toDouble() ?? 0.5,
+      offeredFare: (data['offeredFare'] as num?)?.toDouble() ?? 300.0,
+      passengerFare: (data['passengerFare'] as num?)?.toDouble() ?? 300.0,
+      rating: (data['rating'] as num?)?.toDouble() ?? 5.0,
+      status: data['status'] ?? 'pending',
+      createdAt: (data['createdAt'] as Timestamp?)?.toDate() ?? DateTime.now(),
+    );
+  }
+}
+
 class RideService {
   final CollectionReference _ridesRef = FirebaseFirestore.instance.collection('rides');
 
@@ -184,8 +238,8 @@ class RideService {
     });
   }
 
-  /// Maximum valid age in seconds for a pending ride request to be broadcast to drivers (2 minutes)
-  static const int maxRideRequestAgeSeconds = 120;
+  /// Maximum valid age in seconds for a pending ride request to be broadcast to drivers (3 minutes)
+  static const int maxRideRequestAgeSeconds = 180;
 
   /// 3. Stream all pending active ride requests for riders (filtered for freshness)
   Stream<List<RideModel>> streamAvailableRides() {
@@ -295,6 +349,164 @@ class RideService {
     }
   }
 
+  /// 4.0a Driver submits a fare offer (either matching passenger offer or counter-offer)
+  Future<bool> submitDriverOffer({
+    required String rideId,
+    required String riderId,
+    required String riderName,
+    required String riderPhone,
+    required String vehicleType,
+    required String vehicleModel,
+    required String plateNumber,
+    required LatLng riderLocation,
+    required double distanceToPickupKm,
+    required double offeredFare,
+    required double passengerFare,
+    required double rating,
+  }) async {
+    try {
+      final rideSnap = await _ridesRef.doc(rideId).get();
+      if (!rideSnap.exists) return false;
+      final rideData = rideSnap.data() as Map<String, dynamic>?;
+      if (rideData?['status'] != 'requested') return false;
+
+      await _ridesRef.doc(rideId).collection('offers').doc(riderId).set({
+        'riderId': riderId,
+        'riderName': riderName,
+        'riderPhone': riderPhone,
+        'vehicleType': vehicleType,
+        'vehicleModel': vehicleModel,
+        'plateNumber': plateNumber,
+        'riderLat': riderLocation.latitude,
+        'riderLng': riderLocation.longitude,
+        'distanceToPickupKm': distanceToPickupKm,
+        'offeredFare': offeredFare,
+        'passengerFare': passengerFare,
+        'rating': rating,
+        'status': 'pending',
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+      return true;
+    } catch (e) {
+      debugPrint('Error submitting driver offer: $e');
+      return false;
+    }
+  }
+
+  /// 4.0b Stream all pending driver offers for a requested ride
+  Stream<List<RideOffer>> streamRideOffers(String rideId) {
+    return _ridesRef
+        .doc(rideId)
+        .collection('offers')
+        .where('status', isEqualTo: 'pending')
+        .snapshots()
+        .map((snap) {
+          final list = snap.docs.map((d) => RideOffer.fromFirestore(d)).toList();
+          list.sort((a, b) {
+            final fareCmp = a.offeredFare.compareTo(b.offeredFare);
+            if (fareCmp != 0) return fareCmp;
+            return a.distanceToPickupKm.compareTo(b.distanceToPickupKm);
+          });
+          return list;
+        });
+  }
+
+  /// 4.0c Stream a specific driver's own offer document for real-time status
+  Stream<RideOffer?> streamMyOfferForRide(String rideId, String riderId) {
+    return _ridesRef
+        .doc(rideId)
+        .collection('offers')
+        .doc(riderId)
+        .snapshots()
+        .map((doc) => doc.exists ? RideOffer.fromFirestore(doc) : null);
+  }
+
+  /// 4.0d Passenger declines a specific driver's offer
+  Future<void> declineRideOffer(String rideId, String riderId) async {
+    try {
+      await _ridesRef.doc(rideId).collection('offers').doc(riderId).update({
+        'status': 'declined',
+      });
+    } catch (e) {
+      debugPrint('Error declining ride offer: $e');
+    }
+  }
+
+  /// 4.0e Driver withdraws their own pending offer
+  Future<void> withdrawDriverOffer(String rideId, String riderId) async {
+    try {
+      await _ridesRef.doc(rideId).collection('offers').doc(riderId).delete();
+    } catch (e) {
+      debugPrint('Error withdrawing driver offer: $e');
+    }
+  }
+
+  /// 4.0f Passenger accepts one driver's offer -> assigns driver & removes all other offers
+  Future<bool> acceptDriverOffer({
+    required String rideId,
+    required RideOffer offer,
+  }) async {
+    try {
+      final docRef = _ridesRef.doc(rideId);
+      final success = await FirebaseFirestore.instance.runTransaction<bool>((transaction) async {
+        final snapshot = await transaction.get(docRef);
+        if (!snapshot.exists) return false;
+        final data = snapshot.data() as Map<String, dynamic>?;
+        if (data?['status'] != 'requested') return false;
+
+        transaction.update(docRef, {
+          'riderId': offer.riderId,
+          'riderName': offer.riderName,
+          'riderPhone': offer.riderPhone,
+          'vehicleType': offer.vehicleType,
+          'vehicleModel': offer.vehicleModel,
+          'plateNumber': offer.plateNumber,
+          'riderLat': offer.riderLocation.latitude,
+          'riderLng': offer.riderLocation.longitude,
+          'estimatedFare': offer.offeredFare,
+          'status': 'accepted',
+          'acceptedAt': FieldValue.serverTimestamp(),
+        });
+        return true;
+      });
+
+      if (success) {
+        _onlineRidersRef.doc(offer.riderId).set({
+          'isOnTrip': true,
+          'currentRideId': rideId,
+        }, SetOptions(merge: true)).catchError((_) {});
+
+        // Mark accepted offer & remove/close all other pending offers
+        final offersSnap = await docRef.collection('offers').get();
+        final batch = FirebaseFirestore.instance.batch();
+        for (final doc in offersSnap.docs) {
+          if (doc.id == offer.riderId) {
+            batch.update(doc.reference, {'status': 'accepted'});
+          } else {
+            batch.delete(doc.reference);
+          }
+        }
+        await batch.commit().catchError((_) {});
+      }
+      return success;
+    } catch (e) {
+      debugPrint('Error accepting driver offer: $e');
+      return false;
+    }
+  }
+
+  /// 4.0g Passenger raises/updates their offered fare while waiting for drivers
+  Future<void> updatePassengerOffer(String rideId, double newFare) async {
+    try {
+      await _ridesRef.doc(rideId).update({
+        'estimatedFare': newFare,
+        'offerUpdatedAt': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      debugPrint('Error updating passenger offer: $e');
+    }
+  }
+
   /// 4.1 Start Trip / Passenger Onboard
   Future<void> startTrip(String rideId) async {
     await _ridesRef.doc(rideId).update({
@@ -323,10 +535,15 @@ class RideService {
     });
 
     if (riderId != null) {
-      _onlineRidersRef.doc(riderId).set({
+      await _onlineRidersRef.doc(riderId).set({
         'isOnTrip': false,
         'currentRideId': null,
+        'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true)).catchError((_) {});
+      await _deductRideCommissionIfNeeded(
+        docRef: _ridesRef.doc(rideId),
+        tripKind: 'local',
+      );
     }
   }
 
@@ -342,10 +559,15 @@ class RideService {
     });
 
     if (riderId != null) {
-      _onlineRidersRef.doc(riderId).set({
+      await _onlineRidersRef.doc(riderId).set({
         'isOnTrip': false,
         'currentRideId': null,
+        'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true)).catchError((_) {});
+      await _deductRideCommissionIfNeeded(
+        docRef: _ridesRef.doc(rideId),
+        tripKind: 'local',
+      );
     }
   }
 
@@ -801,10 +1023,14 @@ class RideService {
 
   /// 20. Update intercity booking status
   Future<void> updateIntercityBookingStatus(String bookingId, String status) async {
-    await FirebaseFirestore.instance
-        .collection('intercity_bookings')
-        .doc(bookingId)
-        .update({'status': status});
+    final docRef = FirebaseFirestore.instance.collection('intercity_bookings').doc(bookingId);
+    await docRef.update({'status': status});
+    if (status == 'completed') {
+      await _deductRideCommissionIfNeeded(
+        docRef: docRef,
+        tripKind: 'intercity',
+      );
+    }
   }
 
   /// 21. Admin approve passenger's offered negotiated price
@@ -1249,6 +1475,190 @@ class RideService {
             return bTime.compareTo(aTime);
           });
           return list;
+        });
+  }
+
+  // =========================================================================
+  // DRIVER PREPAID WALLET & AUTOMATIC PER-RIDE COMMISSION DEDUCTION
+  // =========================================================================
+
+  /// Read active platform commission percentage set by Admin in app_settings/local_pricing
+  Future<double> getActiveCommissionPercent() async {
+    try {
+      final doc = await FirebaseFirestore.instance.collection('app_settings').doc('local_pricing').get();
+      final val = (doc.data()?['commissionPercent'] as num?)?.toDouble();
+      return (val != null && val >= 0) ? val : 15.0;
+    } catch (_) {
+      return 15.0;
+    }
+  }
+
+  /// Atomically credit, debit, or set a driver's walletBalance and write an audit transaction.
+  /// Supports `source`: `'manual_admin'`, `'easypaisa_auto'`, `'jazzcash_auto'`, `'ride_commission'`.
+  Future<int> adjustDriverWallet({
+    required String driverUid,
+    required num amount,
+    required String mode, // 'credit' | 'debit' | 'set_balance'
+    required String source,
+    String? note,
+    String? referenceId,
+    double? commissionPercent,
+  }) async {
+    final firestore = FirebaseFirestore.instance;
+    final userRef = firestore.collection('users').doc(driverUid);
+    final txRef = firestore.collection('wallet_transactions').doc();
+
+    final int newBalance = await firestore.runTransaction<int>((tx) async {
+      final snap = await tx.get(userRef);
+      final data = snap.data() ?? {};
+      final int before = ((data['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
+      final int delta = amount.toDouble().round().abs();
+
+      int after;
+      if (mode == 'credit') {
+        after = before + delta;
+      } else if (mode == 'debit') {
+        after = before - delta;
+        if (after < 0) after = 0;
+      } else {
+        after = amount.toDouble().round();
+        if (after < 0) after = 0;
+      }
+
+      tx.set(
+        userRef,
+        {
+          'walletBalance': after,
+          'walletUpdatedAt': FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+
+      tx.set(txRef, {
+        'driverUid': driverUid,
+        'driverName': (data['name'] ?? 'Driver').toString(),
+        'source': source,
+        'type': mode,
+        'amount': mode == 'set_balance' ? after : delta,
+        'balanceBefore': before,
+        'balanceAfter': after,
+        if (commissionPercent != null) 'commissionPercent': commissionPercent,
+        if (referenceId != null) 'referenceId': referenceId,
+        if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+
+      return after;
+    });
+
+    // If driver's balance drops to 0, automatically take them offline so they stop receiving requests
+    if (newBalance <= 0) {
+      final onlineRef = _onlineRidersRef.doc(driverUid);
+      final onlineSnap = await onlineRef.get();
+      if (onlineSnap.exists) {
+        final oData = onlineSnap.data() as Map<String, dynamic>?;
+        if (oData?['isOnTrip'] != true) {
+          await onlineRef.set({
+            'isOnline': false,
+            'updatedAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true)).catchError((_) {});
+          await firestore.collection('users').doc(driverUid).set({
+            'isOnlineNow': false,
+          }, SetOptions(merge: true)).catchError((_) {});
+        }
+      }
+    }
+
+    return newBalance;
+  }
+
+  /// Gateway-ready helper for future Easypaisa / JazzCash auto-credit callbacks or manual Admin top-ups
+  Future<int> creditDriverWallet({
+    required String driverUid,
+    required int amount,
+    String source = 'manual_admin', // 'manual_admin' | 'easypaisa_auto' | 'jazzcash_auto'
+    String? transactionRef,
+    String? note,
+  }) {
+    return adjustDriverWallet(
+      driverUid: driverUid,
+      amount: amount,
+      mode: 'credit',
+      source: source,
+      referenceId: transactionRef,
+      note: note,
+    );
+  }
+
+  /// Idempotently deducts the Admin-configured commission % when a ride completes
+  Future<void> _deductRideCommissionIfNeeded({
+    required DocumentReference docRef,
+    required String tripKind,
+  }) async {
+    try {
+      final snap = await docRef.get();
+      if (!snap.exists) return;
+      final data = (snap.data() as Map<String, dynamic>?) ?? {};
+      if (data['commissionDeducted'] == true) return;
+
+      final riderId = (data['riderId'] as String?)?.trim() ?? '';
+      if (riderId.isEmpty || riderId == 'admin_assigned') return;
+
+      double fare = 0.0;
+      if (tripKind == 'intercity') {
+        fare = (data['fare'] as num?)?.toDouble() ??
+            (data['standardFare'] as num?)?.toDouble() ??
+            0.0;
+      } else {
+        fare = (data['estimatedFare'] as num?)?.toDouble() ?? 0.0;
+      }
+
+      final commPercent = await getActiveCommissionPercent();
+      final int cut = (fare * (commPercent / 100.0)).round();
+
+      await docRef.set({
+        'commissionDeducted': true,
+        'commissionPercentApplied': commPercent,
+        'commissionAmountDeducted': cut,
+      }, SetOptions(merge: true));
+
+      if (cut > 0) {
+        final commLabel = commPercent == commPercent.roundToDouble()
+            ? '${commPercent.toInt()}%'
+            : '${commPercent.toStringAsFixed(1)}%';
+        await adjustDriverWallet(
+          driverUid: riderId,
+          amount: cut,
+          mode: 'debit',
+          source: 'ride_commission',
+          commissionPercent: commPercent,
+          referenceId: docRef.id,
+          note: '${tripKind == "intercity" ? "City-to-City" : "Local Ride"} fee ($commLabel of PKR ${fare.round()})',
+        );
+      }
+    } catch (e) {
+      debugPrint('Error deducting ride commission: $e');
+    }
+  }
+
+  /// Stream recent wallet transactions for a driver (newest first)
+  Stream<List<Map<String, dynamic>>> streamDriverWalletTransactions(String driverUid, {int limit = 15}) {
+    return FirebaseFirestore.instance
+        .collection('wallet_transactions')
+        .where('driverUid', isEqualTo: driverUid)
+        .snapshots()
+        .map((snap) {
+          final items = snap.docs.map((d) {
+            final map = Map<String, dynamic>.from(d.data());
+            map['id'] = d.id;
+            return map;
+          }).toList();
+          items.sort((a, b) {
+            final tA = (a['createdAt'] as Timestamp?)?.toDate() ?? DateTime(2000);
+            final tB = (b['createdAt'] as Timestamp?)?.toDate() ?? DateTime(2000);
+            return tB.compareTo(tA);
+          });
+          return items.take(limit).toList();
         });
   }
 }

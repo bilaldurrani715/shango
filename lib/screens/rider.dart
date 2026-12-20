@@ -16,6 +16,7 @@ import '../widgets.dart';
 import '../widgets/live_map_view.dart';
 import 'auth.dart';
 import 'complete_profile_screen.dart';
+import 'history.dart';
 import 'incoming_ride_screen.dart';
 import 'ride.dart';
 import 'rider_dashboard_screen.dart';
@@ -40,11 +41,47 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   BuildContext? _requestSheetContext;
   bool _isSheetShowing = false;
   bool _isOnActiveRide = false;
+  bool _togglingOnline = false;
+  bool _manuallyTurnedOff = false;
   String _driverVehicleType = 'Bike';
+  int _walletBalance = 0;
+  bool _walletLoaded = false;
+  StreamSubscription<DocumentSnapshot>? _userWalletSub;
+  StreamSubscription<User?>? _authSub;
+  StreamSubscription<RideOffer?>? _myOfferSub;
+  Timer? _radiusScanTimer;
+  List<RideModel> _latestAvailableRides = [];
   final Set<String> _dismissedRideIds = {};
 
-  // Maximum radius in meters to consider a ride request "nearby"
-  static const double maxRadiusMeters = 7000; // 7 km radius
+  // Maximum radius in meters to consider a ride request "nearby" (expands up to 5 km)
+  static const double maxRadiusMeters = 5000; // 5 km max radius
+
+  double _allowedRadiusForRide(RideModel ride) {
+    final age = DateTime.now().difference(ride.createdAt).inSeconds;
+    if (age < 15) return 1500.0; // Wave 1: 1.5 km (nearest drivers first)
+    if (age < 30) return 3000.0; // Wave 2: 3.0 km
+    return maxRadiusMeters;      // Wave 3: 5.0 km max
+  }
+
+  void _evaluateNearbyRides(List<RideModel> rides) {
+    if (!online || !mounted || _isOnActiveRide || _walletBalance <= 0 || _isSheetShowing) return;
+    final now = DateTime.now();
+    final nearbyRides = rides.where((ride) {
+      if (_dismissedRideIds.contains(ride.id)) return false;
+      if (!VehicleCatalog.matches(_driverVehicleType, ride.requestedVehicleType)) {
+        return false;
+      }
+      final ageSeconds = now.difference(ride.createdAt).inSeconds;
+      if (ageSeconds > RideService.maxRideRequestAgeSeconds) return false;
+
+      final distToPickup = LocationService.getDistanceBetween(riderLocation, ride.pickupLocation);
+      return distToPickup <= _allowedRadiusForRide(ride);
+    }).toList();
+
+    if (nearbyRides.isNotEmpty) {
+      _showRequest(nearbyRides.first);
+    }
+  }
 
   @override
   void initState() {
@@ -53,6 +90,16 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     _syncDriverProfile();
     _fetchRiderLocation(saveEvenOffline: true);
     _checkInitialOnlineStatus();
+
+    // Restore online status if FirebaseAuth hydrates after initState
+    _authSub = FirebaseAuth.instance.authStateChanges().listen((user) {
+      if (user != null && mounted) {
+        _syncDriverProfile();
+        if (!online) {
+          _checkInitialOnlineStatus();
+        }
+      }
+    });
 
     // Periodically pick up driver's GPS for Admin fleet radar even when offline
     _backgroundLocationTimer = Timer.periodic(const Duration(seconds: 90), (_) {
@@ -63,7 +110,7 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
 
     // Listen to foreground FCM ride broadcast events
     _fcmRideSub = NotificationService.incomingRideStream.stream.listen((event) {
-      if (!online || !mounted || _isOnActiveRide) return;
+      if (!online || !mounted || _isOnActiveRide || _walletBalance <= 0) return;
       final type = event['type'];
       final rideId = (event['ride_request_id'] ?? event['rideId']) as String?;
       final reqVehicle = (event['vehicle_type'] ?? event['requested_vehicle_type'])?.toString();
@@ -99,14 +146,31 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   Future<void> _syncDriverProfile() async {
     final curUid = FirebaseAuth.instance.currentUser?.uid;
     if (curUid == null) return;
-    try {
-      final data = await AuthService().getUserData(curUid);
-      if (data != null && mounted) {
-        setState(() {
-          _driverVehicleType = VehicleCatalog.normalizeKey(data['vehicleType']?.toString());
-        });
+    _userWalletSub?.cancel();
+    _userWalletSub = FirebaseFirestore.instance
+        .collection('users')
+        .doc(curUid)
+        .snapshots()
+        .listen((snap) {
+      final data = snap.data();
+      if (data == null || !mounted) return;
+      final newBal = ((data['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
+      final newVeh = VehicleCatalog.normalizeKey(data['vehicleType']?.toString());
+      final bool isOnlineNow = data['isOnlineNow'] == true;
+      final bool canBeOnline = newBal > 0 &&
+          data['isApproved'] != false &&
+          data['isSuspended'] != true;
+      setState(() {
+        _driverVehicleType = newVeh;
+        _walletBalance = newBal;
+        _walletLoaded = true;
+      });
+      if (online && newBal <= 0 && !_isOnActiveRide) {
+        _toggleOnline(false);
+      } else if (!online && !_manuallyTurnedOff && !_togglingOnline && isOnlineNow && canBeOnline) {
+        _toggleOnline(true, silentRestore: true);
       }
-    } catch (_) {}
+    });
   }
 
   @override
@@ -117,20 +181,42 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       _syncDriverProfile();
       _fetchRiderLocation(saveEvenOffline: true);
+      if (!online) {
+        _checkInitialOnlineStatus();
+      }
     }
   }
 
   Future<void> _checkInitialOnlineStatus() async {
     final curUid = FirebaseAuth.instance.currentUser?.uid;
-    if (curUid != null) {
-      try {
-        final doc = await FirebaseFirestore.instance.collection('online_riders').doc(curUid).get();
-        if (doc.exists && doc.data()?['isOnline'] == true && mounted) {
-          _toggleOnline(true);
-        }
-      } catch (e) {
-        debugPrint('Error restoring rider online status: $e');
+    if (curUid == null) return;
+    try {
+      final onlineDoc = await FirebaseFirestore.instance.collection('online_riders').doc(curUid).get();
+      final userDoc = await FirebaseFirestore.instance.collection('users').doc(curUid).get();
+      final uData = userDoc.data();
+      final bool wasOnline = (onlineDoc.exists && onlineDoc.data()?['isOnline'] == true) ||
+          (uData?['isOnlineNow'] == true);
+      final int walletBal = ((uData?['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
+
+      if (mounted && uData != null) {
+        setState(() {
+          _driverVehicleType = VehicleCatalog.normalizeKey(uData['vehicleType']?.toString());
+          _walletBalance = walletBal;
+          _walletLoaded = true;
+        });
       }
+
+      if (wasOnline &&
+          !_manuallyTurnedOff &&
+          walletBal > 0 &&
+          uData?['isApproved'] != false &&
+          uData?['isSuspended'] != true &&
+          mounted &&
+          !online) {
+        await _toggleOnline(true, silentRestore: true);
+      }
+    } catch (e) {
+      debugPrint('Error restoring rider online status: $e');
     }
   }
 
@@ -145,13 +231,12 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
       if (curUid != null) {
         if (online) {
           _rideService.updateOnlineRiderPosition(uid: curUid, location: loc);
-        } else if (saveEvenOffline) {
+        } else if (saveEvenOffline && !_togglingOnline) {
           final data = await AuthService().getUserData(curUid);
           if (data?['role'] == 'rider') {
             _rideService.updateDriverLastLocation(
               uid: curUid,
               location: loc,
-              isOnlineNow: false,
             );
           }
         }
@@ -188,10 +273,22 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _toggleOnline(bool v) async {
+  Future<void> _toggleOnline(bool v, {bool silentRestore = false}) async {
+    if (_togglingOnline) return;
+    _togglingOnline = true;
+    try {
+      await _performToggleOnline(v, silentRestore: silentRestore);
+    } finally {
+      _togglingOnline = false;
+    }
+  }
+
+  Future<void> _performToggleOnline(bool v, {bool silentRestore = false}) async {
     if (v) {
+      _manuallyTurnedOff = false;
       var user = FirebaseAuth.instance.currentUser;
       if (user == null) {
+        if (silentRestore) return;
         final didLogin = await Navigator.push<bool>(
           context,
           MaterialPageRoute(builder: (_) => const LoginScreen(asModal: true)),
@@ -344,6 +441,64 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
           return;
         }
 
+        // Check Driver Prepaid Wallet Balance: must be > 0 to go online and receive requests
+        final int walletBal = ((data?['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
+        setState(() {
+          _walletBalance = walletBal;
+          _walletLoaded = true;
+        });
+          if (walletBal <= 0) {
+            if (!mounted) return;
+            await _rideService.setRiderOnlineStatus(
+              uid: authUser.uid,
+              isOnline: false,
+              location: riderLocation,
+            );
+            if (!mounted || silentRestore) return;
+          showDialog(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+              title: Row(
+                children: [
+                  Icon(Icons.account_balance_wallet_rounded, color: Colors.red.shade700),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text('Charge Your Account', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+                  ),
+                ],
+              ),
+              content: const Text(
+                'Your driver wallet balance is PKR 0.\n\nPlease charge your account in Profile so you can go online and receive passenger ride requests.',
+                style: TextStyle(height: 1.4),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close', style: TextStyle(color: Colors.black54)),
+                ),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: C.yellow,
+                    foregroundColor: C.black,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  icon: const Icon(Icons.add_card_rounded, size: 18),
+                  label: const Text('Charge Account', style: TextStyle(fontWeight: FontWeight.w900)),
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const ProfileScreen()),
+                    );
+                  },
+                ),
+              ],
+            ),
+          );
+          return;
+        }
+
         // If location is still default fallback, attempt quick GPS fix
         if (riderLocation.latitude == LocationService.defaultLocation.latitude &&
             riderLocation.longitude == LocationService.defaultLocation.longitude) {
@@ -367,18 +522,21 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
         await NotificationService().saveUserFcmToken(authUser.uid);
       }
     } else {
+      _manuallyTurnedOff = true;
       final authUser = FirebaseAuth.instance.currentUser;
       if (authUser != null) {
         await _rideService.setRiderOnlineStatus(uid: authUser.uid, isOnline: false);
       }
     }
 
+    if (!mounted) return;
     setState(() => online = v);
     if (v) {
       // Clean up any stale or dummy requests left behind in Firestore
       _rideService.purgeStaleRequestedRides();
 
       final curUid = FirebaseAuth.instance.currentUser?.uid;
+      await _riderGpsSub?.cancel();
       _riderGpsSub = LocationService.getPositionStream(distanceFilter: 5).listen((pos) {
         final newLoc = LatLng(pos.latitude, pos.longitude);
         if (mounted) {
@@ -397,8 +555,18 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
         }
       });
 
+      await _ridesSub?.cancel();
+      _radiusScanTimer?.cancel();
+      _radiusScanTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        if (online && mounted && !_isOnActiveRide && !_isSheetShowing && _latestAvailableRides.isNotEmpty) {
+          _evaluateNearbyRides(_latestAvailableRides);
+        }
+      });
+
       _ridesSub = _rideService.streamAvailableRides().listen((rides) {
-        if (!online || !mounted || _isOnActiveRide) return;
+        if (!online || !mounted || _isOnActiveRide || _walletBalance <= 0) return;
+
+        _latestAvailableRides = rides;
 
         // Clean up dismissed IDs that are no longer active requested rides in the system
         _dismissedRideIds.removeWhere((id) => !rides.any((r) => r.id == id));
@@ -407,37 +575,24 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
         if (_currentPromptedRideId != null && _isSheetShowing) {
           final isStillRequested = rides.any((r) => r.id == _currentPromptedRideId);
           if (!isStillRequested) {
-            _dismissCurrentRequest(reason: 'Ride was accepted by another rider or cancelled.');
+            final myUid = FirebaseAuth.instance.currentUser?.uid;
+            // Let _promptedRideSub handle if this driver won the ride!
+            if (myUid == null) {
+              _dismissCurrentRequest(reason: 'Ride was accepted by another rider or cancelled.');
+            }
             return;
           }
         }
 
         // If no sheet is currently showing, look for nearby fresh available rides
         if (!_isSheetShowing) {
-          final now = DateTime.now();
-          final nearbyRides = rides.where((ride) {
-            if (_dismissedRideIds.contains(ride.id)) return false;
-            // Strict vehicle category filter: ONLY show requests matching this rider's vehicle
-            if (!VehicleCatalog.matches(_driverVehicleType, ride.requestedVehicleType)) {
-              return false;
-            }
-            // Prevent old/dummy requests from showing
-            final ageSeconds = now.difference(ride.createdAt).inSeconds;
-            if (ageSeconds > RideService.maxRideRequestAgeSeconds) return false;
-
-            final distToPickup = LocationService.getDistanceBetween(riderLocation, ride.pickupLocation);
-            return distToPickup <= maxRadiusMeters;
-          }).toList();
-
-          if (nearbyRides.isNotEmpty) {
-            final ride = nearbyRides.first;
-            _showRequest(ride);
-          }
+          _evaluateNearbyRides(rides);
         }
       });
     } else {
       _dismissCurrentRequest();
       _ridesSub?.cancel();
+      _radiusScanTimer?.cancel();
       _riderGpsSub?.cancel();
       _heartbeatTimer?.cancel();
       // Keep dismissed IDs active in memory so toggling off/on does not immediately re-prompt rejected rides
@@ -448,8 +603,12 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _dismissCurrentRequest();
+    _authSub?.cancel();
+    _userWalletSub?.cancel();
     _fcmRideSub?.cancel();
     _ridesSub?.cancel();
+    _radiusScanTimer?.cancel();
+    _myOfferSub?.cancel();
     _riderGpsSub?.cancel();
     _heartbeatTimer?.cancel();
     _backgroundLocationTimer?.cancel();
@@ -460,6 +619,8 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   void _dismissCurrentRequest({String? reason}) {
     _promptedRideSub?.cancel();
     _promptedRideSub = null;
+    _myOfferSub?.cancel();
+    _myOfferSub = null;
 
     final ctx = _requestSheetContext;
     if (ctx != null && ctx.mounted) {
@@ -501,223 +662,400 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   void _showRequest(RideModel ride) {
     if (_isSheetShowing || _isOnActiveRide || !mounted) return;
 
-    // Check age of ride request - do not prompt stale or already expired rides
+    // Check age of ride request - allow up to 85s (within 90s expanding 5km search)
     final ageSeconds = DateTime.now().difference(ride.createdAt).inSeconds;
-    if (ageSeconds >= 45) {
+    if (ageSeconds >= 85) {
       _dismissedRideIds.add(ride.id);
       return;
     }
-    final remainingSeconds = (30 - ageSeconds).clamp(5, 30);
+    final remainingSeconds = (90 - ageSeconds).clamp(10, 90);
 
     _isSheetShowing = true;
     _currentPromptedRideId = ride.id;
 
+    final myUid = FirebaseAuth.instance.currentUser?.uid;
+    final distanceToPickup = LocationService.getDistanceBetween(riderLocation, ride.pickupLocation);
+    int livePassengerFare = ride.estimatedFare.round();
+    int driverOfferFare = livePassengerFare;
+    bool driverEditedFare = false;
+    final offerCtrl = TextEditingController(text: livePassengerFare.toString());
+    bool offerSent = false;
+    bool isSubmitting = false;
+    void Function(VoidCallback)? updateSheetState;
+
     // Direct real-time listener on the prompted ride document.
-    // If accepted by another rider, cancelled, or expired, auto-dismiss instantly!
     _promptedRideSub?.cancel();
-    _promptedRideSub = _rideService.streamRide(ride.id).listen((liveRide) {
-      if (liveRide == null || liveRide.status != 'requested') {
-        final reason = (liveRide?.status == 'accepted')
-            ? 'This ride was accepted by another rider.'
-            : 'This ride request is no longer active.';
-        _dismissCurrentRequest(reason: reason);
+    _promptedRideSub = _rideService.streamRide(ride.id).listen((liveRide) async {
+      if (liveRide == null) {
+        _dismissCurrentRequest(reason: 'This ride request is no longer active.');
+        return;
+      }
+      if (liveRide.status == 'requested') {
+        final updatedFare = liveRide.estimatedFare.round();
+        if (updatedFare != livePassengerFare && updateSheetState != null) {
+          updateSheetState!(() {
+            livePassengerFare = updatedFare;
+            if (!driverEditedFare && !offerSent) {
+              driverOfferFare = updatedFare;
+              offerCtrl.text = updatedFare.toString();
+            }
+          });
+        }
+      }
+      if (liveRide.status == 'accepted') {
+        if (myUid != null && liveRide.riderId == myUid) {
+          // Passenger selected THIS driver!
+          _dismissedRideIds.add(ride.id);
+          _dismissCurrentRequest();
+          if (mounted) {
+            _isOnActiveRide = true;
+            await Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => ActiveRideScreen(rideId: ride.id, rider: true),
+              ),
+            );
+            _isOnActiveRide = false;
+            if (online && _walletBalance > 0) {
+              _rideService.updateOnlineRiderPosition(uid: myUid, location: riderLocation);
+            }
+          }
+        } else {
+          _dismissCurrentRequest(reason: 'Passenger selected another driver.');
+        }
+      } else if (liveRide.status != 'requested') {
+        _dismissCurrentRequest(reason: 'This ride request is no longer active.');
       }
     });
 
-    final distanceToPickup = LocationService.getDistanceBetween(riderLocation, ride.pickupLocation);
+    if (myUid != null) {
+      _myOfferSub?.cancel();
+      _myOfferSub = _rideService.streamMyOfferForRide(ride.id, myUid).listen((myOffer) {
+        if (myOffer != null && myOffer.status == 'declined' && _isSheetShowing) {
+          _dismissedRideIds.add(ride.id);
+          _dismissCurrentRequest(reason: 'Passenger declined your offer.');
+        }
+      });
+    }
 
     showModalBottomSheet(
       context: context,
       isDismissible: true,
       enableDrag: true,
+      isScrollControlled: true,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
       builder: (sheetContext) {
         _requestSheetContext = sheetContext;
-        return Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+        return StatefulBuilder(
+          builder: (modalCtx, setModalState) {
+            updateSheetState = setModalState;
+            Future<void> submitOffer(int amount) async {
+              if (isSubmitting) return;
+              setModalState(() => isSubmitting = true);
+
+              final user = FirebaseAuth.instance.currentUser;
+              final authService = AuthService();
+              final userData = user != null ? await authService.getUserData(user.uid) : null;
+
+              final riderName = userData?['name'] ?? user?.displayName ?? 'Rider';
+              final riderPhone = userData?['phone'] ?? user?.phoneNumber ?? '';
+              final vehicleType = userData?['vehicleType'] ?? 'Bike';
+              final vehicleModel = userData?['vehicleModel'] ?? 'Motorbike';
+              final plateNumber = userData?['plateNumber'] ?? '';
+              final rating = (userData?['rating'] as num?)?.toDouble() ?? 5.0;
+
+              final ok = await _rideService.submitDriverOffer(
+                rideId: ride.id,
+                riderId: user?.uid ?? 'rider_1',
+                riderName: riderName,
+                riderPhone: riderPhone,
+                vehicleType: vehicleType,
+                vehicleModel: vehicleModel,
+                plateNumber: plateNumber,
+                riderLocation: riderLocation,
+                distanceToPickupKm: distanceToPickup / 1000.0,
+                offeredFare: amount.toDouble(),
+                passengerFare: livePassengerFare.toDouble(),
+                rating: rating,
+              );
+
+              if (!modalCtx.mounted) return;
+              if (ok) {
+                setModalState(() {
+                  driverOfferFare = amount;
+                  offerSent = true;
+                  isSubmitting = false;
+                });
+              } else {
+                setModalState(() => isSubmitting = false);
+                _dismissedRideIds.add(ride.id);
+                if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                  Navigator.of(sheetContext).pop();
+                }
+                _dismissCurrentRequest(reason: 'This ride is no longer available.');
+              }
+            }
+
+            return Padding(
+              padding: EdgeInsets.fromLTRB(
+                24,
+                20,
+                24,
+                24 + MediaQuery.of(modalCtx).viewInsets.bottom,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text('New ride request', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-                        if (ride.requestedVehicleType != null)
-                          Text(
-                            'Vehicle: ${VehicleCatalog.displayNameFor(ride.requestedVehicleType)}',
-                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.amber.shade900),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                offerSent ? 'Offer Sent to Passenger' : 'New ride request',
+                                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+                              ),
+                              if (ride.requestedVehicleType != null)
+                                Text(
+                                  'Vehicle: ${VehicleCatalog.displayNameFor(ride.requestedVehicleType)}',
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.amber.shade900),
+                                ),
+                            ],
                           ),
+                        ),
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(color: Colors.green.shade100, borderRadius: BorderRadius.circular(12)),
+                              child: Text(
+                                '${LocationService.formatDistance(distanceToPickup)} away',
+                                style: TextStyle(color: Colors.green.shade800, fontWeight: FontWeight.bold, fontSize: 12),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(Icons.close, color: Colors.black54, size: 20),
+                              tooltip: 'Close',
+                              onPressed: () async {
+                                _dismissedRideIds.add(ride.id);
+                                if (offerSent && myUid != null) {
+                                  await _rideService.withdrawDriverOffer(ride.id, myUid);
+                                }
+                                if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                                  Navigator.of(sheetContext).pop();
+                                }
+                                _dismissCurrentRequest();
+                              },
+                            ),
+                          ],
+                        ),
                       ],
                     ),
-                  ),
-                  Row(
-                    children: [
+                    const SizedBox(height: 10),
+                    _RideRequestTimerBar(
+                      totalSeconds: remainingSeconds,
+                      onTimeout: () {
+                        _dismissedRideIds.add(ride.id);
+                        if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                          Navigator.of(sheetContext).pop();
+                        }
+                        _dismissCurrentRequest(reason: 'Ride request expired.');
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.circle, color: Colors.green, size: 14),
+                      title: Text(ride.pickupAddress, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: const Text('Pickup point', style: TextStyle(fontSize: 12)),
+                    ),
+                    ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.square, color: C.yellow, size: 14),
+                      title: Text(ride.dropAddress, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: const Text('Drop destination', style: TextStyle(fontSize: 12)),
+                    ),
+                    const Divider(),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'Trip: ${LocationService.formatDistance(ride.distanceKm * 1000)}',
+                          style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.black54),
+                        ),
+                        Text(
+                          'Passenger Offer: PKR $livePassengerFare',
+                          style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15, color: C.black),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    if (offerSent) ...[
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(color: Colors.green.shade100, borderRadius: BorderRadius.circular(12)),
-                        child: Text(
-                          '${LocationService.formatDistance(distanceToPickup)} away',
-                          style: TextStyle(color: Colors.green.shade800, fontWeight: FontWeight.bold, fontSize: 12),
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: C.yellow),
+                        ),
+                        child: Column(
+                          children: [
+                            const SizedBox(
+                              width: 24,
+                              height: 24,
+                              child: CircularProgressIndicator(strokeWidth: 3, color: C.yellow),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'Your Offer: PKR $driverOfferFare',
+                              style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16),
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              'Waiting for passenger to accept you…',
+                              style: TextStyle(fontSize: 12.5, color: Colors.black54),
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.close, color: Colors.black54, size: 20),
-                        tooltip: 'Close',
-                        onPressed: () {
+                      const SizedBox(height: 12),
+                      PrimaryButton(
+                        'Withdraw Offer',
+                        bg: Colors.red.shade600,
+                        fg: C.white,
+                        onTap: () async {
                           _dismissedRideIds.add(ride.id);
+                          if (myUid != null) {
+                            await _rideService.withdrawDriverOffer(ride.id, myUid);
+                          }
                           if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
                             Navigator.of(sheetContext).pop();
                           }
                           _dismissCurrentRequest();
                         },
                       ),
-                    ],
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _RideRequestTimerBar(
-                totalSeconds: remainingSeconds,
-                onTimeout: () {
-                  _dismissedRideIds.add(ride.id);
-                  if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
-                    Navigator.of(sheetContext).pop();
-                  }
-                  _dismissCurrentRequest(reason: 'Ride request expired.');
-                },
-              ),
-              const SizedBox(height: 18),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.circle, color: Colors.green, size: 14),
-                title: Text(ride.pickupAddress, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: const Text('Pickup point', style: TextStyle(fontSize: 12)),
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.square, color: C.yellow, size: 14),
-                title: Text(ride.dropAddress, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: const Text('Drop destination', style: TextStyle(fontSize: 12)),
-              ),
-              const Divider(),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Trip: ${LocationService.formatDistance(ride.distanceKm * 1000)}',
-                    style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.black54),
-                  ),
-                  Text(
-                    'PKR ${ride.estimatedFare.toStringAsFixed(0)} (Cash)',
-                    style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: C.black),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              Row(
-                children: [
-                  Expanded(
-                    child: PrimaryButton(
-                      'Reject',
-                      bg: Colors.red.shade600,
-                      fg: C.white,
-                      onTap: () {
-                        _dismissedRideIds.add(ride.id);
-                        if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
-                          Navigator.of(sheetContext).pop();
-                        }
-                        _dismissCurrentRequest();
-                      },
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: PrimaryButton(
-                      'Accept',
-                      bg: Colors.green.shade600,
-                      fg: C.white,
-                      onTap: () async {
-                        _dismissedRideIds.add(ride.id);
-                        if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
-                          Navigator.of(sheetContext).pop();
-                        }
-                        _dismissCurrentRequest();
-
-                        final user = FirebaseAuth.instance.currentUser;
-                        final authService = AuthService();
-                        final userData = user != null ? await authService.getUserData(user.uid) : null;
-
-                        final riderName = userData?['name'] ?? user?.displayName ?? 'Rider';
-                        final riderPhone = userData?['phone'] ?? user?.phoneNumber ?? '';
-                        final vehicleType = userData?['vehicleType'] ?? 'Bike';
-                        final vehicleModel = userData?['vehicleModel'] ?? 'Motorbike';
-                        final plateNumber = userData?['plateNumber'] ?? '';
-
-                        final accepted = await _rideService.acceptRide(
-                          rideId: ride.id,
-                          riderId: user?.uid ?? 'rider_1',
-                          riderName: riderName,
-                          riderPhone: riderPhone,
-                          vehicleType: vehicleType,
-                          vehicleModel: vehicleModel,
-                          plateNumber: plateNumber,
-                          riderLocation: riderLocation,
-                        );
-
-                        if (accepted) {
-                          if (mounted) {
-                            _isOnActiveRide = true;
-                            await Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) => ActiveRideScreen(rideId: ride.id, rider: true),
-                              ),
-                            );
-                            _isOnActiveRide = false;
-                          }
-                        } else {
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: const Row(
-                                  children: [
-                                    Icon(Icons.info_outline, color: Colors.white, size: 20),
-                                    SizedBox(width: 10),
-                                    Expanded(
-                                      child: Text(
-                                        'This ride was already accepted by another rider or has expired!',
-                                        style: TextStyle(fontWeight: FontWeight.bold),
-                                      ),
-                                    ),
-                                  ],
+                    ] else ...[
+                      const Text(
+                        'Send Your Fare (PKR)',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Colors.black87),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          for (final delta in [20, 50, 100]) ...[
+                            InkWell(
+                              onTap: () {
+                                final next = (driverOfferFare + delta).clamp(50, 50000);
+                                setModalState(() {
+                                  driverEditedFare = true;
+                                  driverOfferFare = next;
+                                  offerCtrl.text = next.toString();
+                                });
+                              },
+                              borderRadius: BorderRadius.circular(8),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                                decoration: BoxDecoration(
+                                  color: Colors.grey.shade200,
+                                  borderRadius: BorderRadius.circular(8),
                                 ),
-                                backgroundColor: Colors.red.shade700,
-                                behavior: SnackBarBehavior.floating,
-                                duration: const Duration(seconds: 4),
+                                child: Text('+$delta', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
                               ),
-                            );
-                          }
-                        }
-                      },
-                    ),
-                  ),
-                ],
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
+                            child: TextField(
+                              controller: offerCtrl,
+                              keyboardType: TextInputType.number,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15),
+                              decoration: InputDecoration(
+                                prefixText: 'PKR ',
+                                isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+                                filled: true,
+                                fillColor: C.grey,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                  borderSide: BorderSide.none,
+                                ),
+                              ),
+                              onChanged: (v) {
+                                final p = int.tryParse(v.trim());
+                                if (p != null && p >= 50) {
+                                  setModalState(() {
+                                    driverEditedFare = true;
+                                    driverOfferFare = p;
+                                  });
+                                }
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: PrimaryButton(
+                              'Reject',
+                              bg: Colors.red.shade600,
+                              fg: C.white,
+                              onTap: () {
+                                _dismissedRideIds.add(ride.id);
+                                if (sheetContext.mounted && Navigator.of(sheetContext).canPop()) {
+                                  Navigator.of(sheetContext).pop();
+                                }
+                                _dismissCurrentRequest();
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            flex: 2,
+                            child: PrimaryButton(
+                              isSubmitting
+                                  ? 'Sending…'
+                                  : (driverOfferFare == livePassengerFare
+                                      ? 'Accept PKR $livePassengerFare'
+                                      : 'Send PKR $driverOfferFare'),
+                              bg: driverOfferFare == livePassengerFare ? Colors.green.shade600 : C.yellow,
+                              fg: driverOfferFare == livePassengerFare ? C.white : C.black,
+                              onTap: isSubmitting
+                                  ? null
+                                  : () {
+                                      final finalAmt = (int.tryParse(offerCtrl.text.trim()) ?? driverOfferFare)
+                                          .clamp(50, 50000);
+                                      submitOffer(finalAmt);
+                                    },
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
               ),
-            ],
-          ),
+            );
+          },
         );
       },
     ).whenComplete(() {
       _dismissedRideIds.add(ride.id);
       _promptedRideSub?.cancel();
       _promptedRideSub = null;
+      _myOfferSub?.cancel();
+      _myOfferSub = null;
       _isSheetShowing = false;
       _requestSheetContext = null;
       _currentPromptedRideId = null;
@@ -826,15 +1164,101 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                if (curUser != null && _walletLoaded && _walletBalance <= 0) ...[
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFEF2F2),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: Colors.red.shade300, width: 1.3),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.warning_amber_rounded, color: Colors.red.shade700, size: 22),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Charge your account (PKR 0)',
+                                style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: Colors.red.shade900),
+                              ),
+                              Text(
+                                'Add wallet balance in Profile to receive ride requests.',
+                                style: TextStyle(fontSize: 11, color: Colors.red.shade800),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: C.black,
+                            foregroundColor: C.yellow,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                          ),
+                          onPressed: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => const ProfileScreen()),
+                            );
+                          },
+                          child: const Text('Charge', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   activeThumbColor: C.black,
                   activeTrackColor: C.yellow,
-                  title: Text(
-                    online ? "You're online" : "You're offline",
-                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+                  title: Row(
+                    children: [
+                      Text(
+                        online ? "You're online" : "You're offline",
+                        style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+                      ),
+                      if (curUser != null && _walletLoaded) ...[
+                        const SizedBox(width: 8),
+                        InkWell(
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => const ProfileScreen()),
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: _walletBalance > 0 ? const Color(0xFFDCFCE7) : const Color(0xFFFEE2E2),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              'Wallet: PKR $_walletBalance',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w900,
+                                color: _walletBalance > 0 ? const Color(0xFF166534) : Colors.red.shade800,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
-                  subtitle: Text(online ? 'Searching within 7 km radius…' : 'Go online to receive nearby requests'),
+                  subtitle: Text(
+                    online
+                        ? 'Searching within 5 km radius…'
+                        : (_walletLoaded && _walletBalance <= 0
+                            ? 'Charge your account to go online'
+                            : 'Go online to receive nearby requests'),
+                  ),
                   value: online,
                   onChanged: _toggleOnline,
                 ),

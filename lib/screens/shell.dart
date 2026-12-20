@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/location_service.dart';
 import '../services/notification_service.dart';
@@ -131,10 +132,21 @@ class _HomeShellState extends State<HomeShell> {
       builder: (context, rider, _) => Scaffold(
         appBar: AppBar(
           elevation: 0,
+          toolbarHeight: rider ? kToolbarHeight : 80,
+          leading: Builder(
+            builder: (ctx) => IconButton(
+              icon: Icon(Icons.menu_rounded, color: C.black, size: rider ? 24 : 30),
+              tooltip: 'Menu',
+              onPressed: () => Scaffold.of(ctx).openDrawer(),
+            ),
+          ),
           title: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Logo(size: 28),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(rider ? 10 : 14),
+                child: Logo(size: rider ? 28 : 35),
+              ),
               if (rider) ...[
                 const SizedBox(width: 8),
                 Container(
@@ -156,12 +168,13 @@ class _HomeShellState extends State<HomeShell> {
               ],
             ],
           ),
-          centerTitle: true,
+          titleSpacing: rider ? null : 0,
+          centerTitle: rider,
           actions: [
             // 0. Admin Quick Action in AppBar
             if (_isAdmin)
               IconButton(
-                icon: const Icon(Icons.radar_rounded, color: C.black, size: 24),
+                icon: Icon(Icons.radar_rounded, color: C.black, size: rider ? 24 : 28),
                 tooltip: 'Fleet Radar Map',
                 onPressed: () => Navigator.push(
                   context,
@@ -179,7 +192,7 @@ class _HomeShellState extends State<HomeShell> {
                     alignment: Alignment.center,
                     children: [
                       IconButton(
-                        icon: const Icon(Icons.notifications_outlined, color: C.black, size: 24),
+                        icon: Icon(Icons.notifications_outlined, color: C.black, size: rider ? 24 : 28),
                         tooltip: 'Notifications',
                         onPressed: () => Navigator.push(
                           context,
@@ -188,7 +201,7 @@ class _HomeShellState extends State<HomeShell> {
                       ),
                       if (unread > 0)
                         Positioned(
-                          top: 8,
+                          top: rider ? 8 : 16,
                           right: 8,
                           child: Container(
                             padding: const EdgeInsets.all(4),
@@ -228,22 +241,7 @@ class _HomeShellState extends State<HomeShell> {
                         style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
                       ),
                     )
-                  : TextButton.icon(
-                      style: TextButton.styleFrom(
-                        backgroundColor: C.black,
-                        foregroundColor: C.yellow,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                      onPressed: () {
-                        Navigator.push(context, MaterialPageRoute(builder: (_) => const IntercityBookingScreen()));
-                      },
-                      icon: const Icon(Icons.airport_shuttle, size: 16, color: C.yellow),
-                      label: const Text(
-                        'City-to-City',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
-                      ),
-                    ),
+                  : const Center(child: _AnimatedIntercityAppBarPill()),
             ),
           ],
         ),
@@ -683,6 +681,152 @@ class _PolicySection extends StatelessWidget {
           const SizedBox(height: 4),
           Text(body, style: const TextStyle(fontSize: 12.5, color: Colors.black87, height: 1.45)),
         ],
+      ),
+    );
+  }
+}
+
+class _AnimatedIntercityAppBarPill extends StatefulWidget {
+  const _AnimatedIntercityAppBarPill();
+
+  @override
+  State<_AnimatedIntercityAppBarPill> createState() => _AnimatedIntercityAppBarPillState();
+}
+
+class _AnimatedIntercityAppBarPillState extends State<_AnimatedIntercityAppBarPill> {
+  int _idx = 0;
+  Timer? _timer;
+
+  List<VehicleOptionInfo> get _vehicles => VehicleCatalog.intercityVehicles;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(milliseconds: 2200), (_) {
+      if (!mounted || _vehicles.isEmpty) return;
+      setState(() {
+        _idx = (_idx + 1) % _vehicles.length;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String _subLabelFor(VehicleOptionInfo v) {
+    switch (v.key) {
+      case 'Car':
+        return 'Car • Rent';
+      case 'Wagon':
+        return 'Wagon • Rent';
+      case 'Bus':
+        return 'Bus • Rent';
+      case 'Truck':
+        return 'Truck • Cargo';
+      case 'Ambulance':
+        return 'Ambulance';
+      default:
+        return v.shortName;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final list = _vehicles;
+    final current = list[_idx % list.length];
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => IntercityBookingScreen(initialVehicleKey: current.key),
+            ),
+          );
+        },
+        child: Container(
+          height: 64,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: C.black,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: C.yellow, width: 1.8),
+            boxShadow: const [
+              BoxShadow(color: Colors.black26, blurRadius: 6, offset: Offset(0, 2)),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 50,
+                height: 50,
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 350),
+                  transitionBuilder: (child, anim) => ScaleTransition(
+                    scale: Tween<double>(begin: 0.78, end: 1.0).animate(anim),
+                    child: FadeTransition(opacity: anim, child: child),
+                  ),
+                  child: Image.asset(
+                    current.imageAsset,
+                    key: ValueKey<String>(current.key),
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, __, ___) => Icon(
+                      current.fallbackIcon,
+                      key: ValueKey<String>('icon_${current.key}'),
+                      size: 28,
+                      color: C.black,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'City to City',
+                    style: TextStyle(
+                      color: C.yellow,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 0.2,
+                      height: 1.1,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 280),
+                    child: Text(
+                      _subLabelFor(current),
+                      key: ValueKey<String>('lbl_${current.key}'),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        height: 1.1,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(width: 6),
+              const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: C.yellow),
+            ],
+          ),
+        ),
       ),
     );
   }

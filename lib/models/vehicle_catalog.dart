@@ -51,9 +51,9 @@ class VehicleCatalog {
     ),
     VehicleOptionInfo(
       key: 'Para Rickshaw',
-      displayName: 'Para Rickshaw (Chingchi)',
-      shortName: 'Chingchi',
-      subtitle: 'Budget group ride',
+      displayName: 'Sazgar',
+      shortName: 'Sazgar',
+      subtitle: 'Sazgar 3-wheeler ride',
       imageAsset: 'assets/images/vehicles/para_rickshaw.png',
       fallbackIcon: Icons.airport_shuttle,
       defaultBaseFare: 100.0,
@@ -113,9 +113,16 @@ class VehicleCatalog {
     ),
   ];
 
-  /// Vehicles that can be booked directly for in-city local rides (excludes City-to-City redirect)
+  /// Local in-city ride vehicles (Motorcycle, Rickshaw, Para Rickshaw / Chingchi)
+  static const Set<String> _localKeys = {'Bike', 'Auto', 'Para Rickshaw'};
+
+  /// Vehicles that can be booked directly for in-city local rides
   static List<VehicleOptionInfo> get localVehicles =>
-      allVehicles.where((v) => !v.opensIntercity).toList();
+      allVehicles.where((v) => _localKeys.contains(v.key)).toList();
+
+  /// Vehicles available for City-to-City bookings (Car, Wagon, Bus, Truck, Ambulance)
+  static List<VehicleOptionInfo> get intercityVehicles =>
+      allVehicles.where((v) => !_localKeys.contains(v.key)).toList();
 
   /// Driver registration vehicle choices
   static List<VehicleOptionInfo> get driverVehicleOptions => allVehicles;
@@ -125,8 +132,8 @@ class VehicleCatalog {
     final v = (raw ?? '').trim().toLowerCase();
     if (v.isEmpty) return 'Bike';
 
-    // Check Para Rickshaw / Chingchi BEFORE general Rickshaw
-    if (v.contains('para') || v.contains('chingchi') || v.contains('chanchi') || v.contains('qingqi')) {
+    // Check Sazgar / Para Rickshaw / Chingchi BEFORE general Rickshaw
+    if (v.contains('sazgar') || v.contains('para') || v.contains('chingchi') || v.contains('chanchi') || v.contains('qingqi')) {
       return 'Para Rickshaw';
     }
     if (v.contains('ambulance') || v.contains('medical') || v.contains('emergency')) {

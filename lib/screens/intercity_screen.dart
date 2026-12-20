@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/location_service.dart';
 import '../services/notification_service.dart';
@@ -20,6 +21,8 @@ class CityRoute {
   final double distanceKm;
   final String durationText;
   final Map<String, int> baseFares;
+  final Map<String, int> seatFares;
+  final Map<String, int> totalSeats;
 
   const CityRoute({
     this.id,
@@ -28,6 +31,8 @@ class CityRoute {
     required this.distanceKm,
     required this.durationText,
     required this.baseFares,
+    this.seatFares = const {},
+    this.totalSeats = const {},
   });
 }
 
@@ -201,8 +206,16 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   bool _isRoundTrip = false; // false = One Way, true = Two Way (Round Trip)
   CityRoute _selectedRoute = availableRoutes[0];
   int _selectedRouteIndex = 0;
-  late String _selectedVehicleKey = widget.initialVehicleKey ?? 'AC Sedan Car';
+  late String _selectedVehicleKey = widget.initialVehicleKey != null
+      ? VehicleCatalog.normalizeKey(widget.initialVehicleKey)
+      : 'Car';
+  int _bookingStep = 0; // 0: Vehicle, 1: Seats, 2: Location/Date/Time, 3: Seat-Wise Price, 4: Details & Confirm
+  int _seatCount = 1;
+  bool _isFullVehicle = false;
   DateTime _selectedDate = DateTime.now().add(const Duration(hours: 3));
+
+  String get _selectedSeatOption =>
+      _isFullVehicle ? 'Full Vehicle' : '$_seatCount ${_seatCount == 1 ? 'Seat' : 'Seats'}';
   TimeOfDay _selectedTime = const TimeOfDay(hour: 8, minute: 30);
   
   // Return schedule if Two-Way
@@ -279,27 +292,68 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
   }
 
   int _calculateStandardFare({String? vehicleKey}) {
-    final key = vehicleKey ?? _selectedVehicleKey;
+    final key = VehicleCatalog.normalizeKey(vehicleKey ?? _selectedVehicleKey);
     int oneWay;
     if (_isCustomRoute) {
-      if (key == 'AC Sedan Car') {
+      if (key == 'Car') {
         oneWay = 7000;
-      } else if (key == 'Economy Car') {
-        oneWay = 5500;
-      } else if (key == 'Bike / Express') {
-        oneWay = 3000;
+      } else if (key == 'Wagon') {
+        oneWay = 9500;
+      } else if (key == 'Bus') {
+        oneWay = 15000;
+      } else if (key == 'Truck') {
+        oneWay = 14000;
+      } else if (key == 'Ambulance') {
+        oneWay = 12000;
       } else {
-        oneWay = 10000;
+        oneWay = 7000;
       }
     } else {
-      oneWay = _selectedRoute.baseFares[key] ?? 6000;
+      oneWay = _selectedRoute.baseFares[key] ??
+          _selectedRoute.baseFares['AC Sedan Car'] ??
+          6000;
     }
 
     if (_isRoundTrip) {
-      // 15% discount on round-trip booking
       return (oneWay * 1.85).round();
     }
     return oneWay;
+  }
+
+  int _maxSeatsForVehicle(String vehicleKey) {
+    final normalized = VehicleCatalog.normalizeKey(vehicleKey);
+    if (!_isCustomRoute) {
+      final adminSeats = _selectedRoute.totalSeats[normalized];
+      if (adminSeats != null && adminSeats > 0) return adminSeats;
+    }
+    if (normalized == 'Car') return 4;
+    if (normalized == 'Wagon') return 7;
+    if (normalized == 'Bus') return 30;
+    return 1; // Truck, Ambulance -> Full Vehicle
+  }
+
+  ({int fullFare, int perSeatFare, int totalFare, int maxSeats}) _seatWisePricing() {
+    final key = VehicleCatalog.normalizeKey(_selectedVehicleKey);
+    final fullFare = _calculateStandardFare();
+    final maxSeats = _maxSeatsForVehicle(_selectedVehicleKey);
+
+    int perSeatFare;
+    final adminSeatFare = !_isCustomRoute ? _selectedRoute.seatFares[key] : null;
+    if (adminSeatFare != null && adminSeatFare > 0) {
+      perSeatFare = _isRoundTrip ? (adminSeatFare * 1.85).round() : adminSeatFare;
+    } else {
+      perSeatFare = maxSeats <= 1 ? fullFare : (fullFare / maxSeats).round();
+    }
+
+    final totalFare = (_isFullVehicle || maxSeats <= 1 || _seatCount >= maxSeats)
+        ? fullFare
+        : (perSeatFare * _seatCount);
+    return (
+      fullFare: fullFare,
+      perSeatFare: perSeatFare,
+      totalFare: totalFare,
+      maxSeats: maxSeats,
+    );
   }
 
   Future<void> _makeCall(String phone) async {
@@ -587,7 +641,8 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         ? '$toCity Main City / Terminal'
         : _dropAddressController.text.trim();
     
-    final standardFare = _calculateStandardFare();
+    final pricing = _seatWisePricing();
+    final standardFare = pricing.totalFare;
 
     final timeStr = _formatTimeOfDay(_selectedTime);
     final dateStr = '${_selectedDate.day}/${_selectedDate.month}/${_selectedDate.year}';
@@ -611,6 +666,10 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         'pickupCoordinates': _pickupCoordinates != null ? {'latitude': _pickupCoordinates!.latitude, 'longitude': _pickupCoordinates!.longitude} : null,
         'dropCoordinates': _dropCoordinates != null ? {'latitude': _dropCoordinates!.latitude, 'longitude': _dropCoordinates!.longitude} : null,
         'vehicleType': _selectedVehicleKey,
+        'seatSelection': _selectedSeatOption,
+        'seatCount': _isFullVehicle ? pricing.maxSeats : _seatCount,
+        'isFullVehicle': _isFullVehicle,
+        'perSeatFare': pricing.perSeatFare,
         'standardFare': standardFare,
         'fare': 0, // Final fare is set exclusively from Admin side
         'fareConfirmed': false,
@@ -633,6 +692,8 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
         fromCity: fromCity,
         toCity: toCity,
         vehicleType: _selectedVehicleKey,
+        seatSelection: _selectedSeatOption,
+        estimatedSeatFare: standardFare,
         bookingId: docRef.id,
       );
 
@@ -854,6 +915,484 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
     );
   }
 
+  static const List<String> _stepTitles = [
+    'Select Vehicle',
+    'Select Seats',
+    'Location, Date & Time',
+    'Seat-Wise Price',
+    'Review & Confirm',
+  ];
+
+  void _selectVehicleAndInitSeats(String vehicleKey) {
+    final maxSeats = _maxSeatsForVehicle(vehicleKey);
+    setState(() {
+      _selectedVehicleKey = vehicleKey;
+      if (maxSeats <= 1) {
+        _isFullVehicle = true;
+        _seatCount = 1;
+      } else {
+        _isFullVehicle = false;
+        if (_seatCount > maxSeats) _seatCount = maxSeats;
+        if (_seatCount < 1) _seatCount = 1;
+      }
+    });
+  }
+
+  Widget _buildStepIndicator() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'Step ${_bookingStep + 1} of 5 • ${_stepTitles[_bookingStep]}',
+              style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900, color: C.black),
+            ),
+            if (_bookingStep > 0)
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 30),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => setState(() => _bookingStep--),
+                icon: const Icon(Icons.arrow_back, size: 16, color: C.black),
+                label: const Text('Back', style: TextStyle(color: C.black, fontWeight: FontWeight.w800, fontSize: 12.5)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: List.generate(5, (i) {
+            final active = i <= _bookingStep;
+            return Expanded(
+              child: Container(
+                height: 6,
+                margin: EdgeInsets.only(right: i < 4 ? 6 : 0),
+                decoration: BoxDecoration(
+                  color: active ? C.yellow : Colors.grey.shade300,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+            );
+          }),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildVehicleStep() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('1. Choose City-to-City Vehicle', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+        const SizedBox(height: 10),
+        Column(
+          children: VehicleCatalog.intercityVehicles.map((v) {
+            final isSelected = VehicleCatalog.normalizeKey(_selectedVehicleKey) == v.key;
+            final maxSeats = _maxSeatsForVehicle(v.key);
+            final capText = maxSeats <= 1 ? 'Full Vehicle' : 'Up to $maxSeats Seats';
+            return InkWell(
+              onTap: () => _selectVehicleAndInitSeats(v.key),
+              borderRadius: BorderRadius.circular(16),
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: isSelected ? C.yellow.withValues(alpha: 0.18) : Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: isSelected ? C.black : Colors.grey.shade300,
+                    width: isSelected ? 2 : 1,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 54,
+                      height: 54,
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: isSelected ? Colors.white : C.grey,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Image.asset(
+                        v.imageAsset,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Icon(v.fallbackIcon, color: C.black, size: 26),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(v.displayName, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                          const SizedBox(height: 2),
+                          Text('${v.subtitle} • $capText', style: TextStyle(color: Colors.grey.shade600, fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Icon(
+                      isSelected ? Icons.check_circle : Icons.radio_button_unchecked,
+                      color: isSelected ? C.black : Colors.grey.shade400,
+                      size: 22,
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 14),
+        PrimaryButton(
+          'Next: Select Seats',
+          onTap: () => setState(() => _bookingStep = 1),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSeatsStep() {
+    final vInfo = VehicleCatalog.byKey(_selectedVehicleKey);
+    final maxSeats = _maxSeatsForVehicle(_selectedVehicleKey);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: C.grey,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 44,
+                height: 44,
+                child: Image.asset(
+                  vInfo.imageAsset,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => Icon(vInfo.fallbackIcon, size: 26, color: C.black),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(vInfo.displayName, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                    Text(
+                      maxSeats <= 1 ? 'Full vehicle booking only' : 'Maximum capacity: $maxSeats seats',
+                      style: TextStyle(fontSize: 11.5, color: Colors.grey.shade700),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        const Text('2. Select Required Seats', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+        const SizedBox(height: 10),
+
+        if (maxSeats <= 1) ...[
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: C.yellow.withValues(alpha: 0.2),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: C.black, width: 1.5),
+            ),
+            child: Row(
+              children: [
+                Icon(vInfo.fallbackIcon, size: 28, color: C.black),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Full Vehicle Selected', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                      Text('Reserved exclusively for your trip', style: TextStyle(fontSize: 12, color: Colors.black54)),
+                    ],
+                  ),
+                ),
+                const Icon(Icons.check_circle, color: C.black),
+              ],
+            ),
+          ),
+        ] else ...[
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              for (int s = 1; s <= (maxSeats <= 7 ? maxSeats - 1 : 6); s++)
+                ChoiceChip(
+                  avatar: Icon(Icons.event_seat_rounded, size: 16, color: (!_isFullVehicle && _seatCount == s) ? C.black : Colors.black54),
+                  label: Text('$s ${s == 1 ? "Seat" : "Seats"}', style: const TextStyle(fontWeight: FontWeight.w800, color: C.black)),
+                  selected: !_isFullVehicle && _seatCount == s,
+                  selectedColor: C.yellow,
+                  backgroundColor: C.grey,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    side: BorderSide(color: (!_isFullVehicle && _seatCount == s) ? C.black : Colors.grey.shade300),
+                  ),
+                  onSelected: (_) => setState(() {
+                    _isFullVehicle = false;
+                    _seatCount = s;
+                  }),
+                ),
+              ChoiceChip(
+                avatar: Icon(Icons.directions_car_filled, size: 16, color: _isFullVehicle ? C.black : Colors.black54),
+                label: Text('Full Vehicle ($maxSeats Seats)', style: const TextStyle(fontWeight: FontWeight.w800, color: C.black)),
+                selected: _isFullVehicle,
+                selectedColor: C.yellow,
+                backgroundColor: C.grey,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: BorderSide(color: _isFullVehicle ? C.black : Colors.grey.shade300),
+                ),
+                onSelected: (_) => setState(() {
+                  _isFullVehicle = true;
+                  _seatCount = maxSeats;
+                }),
+              ),
+            ],
+          ),
+          if (maxSeats > 7) ...[
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: C.grey,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Custom Seat Count:', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.remove_circle_outline),
+                        onPressed: _seatCount > 1
+                            ? () => setState(() {
+                                  _isFullVehicle = false;
+                                  _seatCount--;
+                                })
+                            : null,
+                      ),
+                      Text(
+                        _isFullVehicle ? '$maxSeats (All)' : '$_seatCount',
+                        style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.add_circle_outline),
+                        onPressed: _seatCount < maxSeats
+                            ? () => setState(() {
+                                  _seatCount++;
+                                  _isFullVehicle = _seatCount >= maxSeats;
+                                })
+                            : null,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+        const SizedBox(height: 20),
+        PrimaryButton(
+          'Next: Location, Date & Time',
+          onTap: () => setState(() => _bookingStep = 2),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPriceStep() {
+    final vInfo = VehicleCatalog.byKey(_selectedVehicleKey);
+    final pricing = _seatWisePricing();
+    final fromCity = _isCustomRoute ? _customFromController.text.trim() : _selectedRoute.from;
+    final toCity = _isCustomRoute ? _customToController.text.trim() : _selectedRoute.to;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('4. Seat-Wise Price Breakdown', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: const Color(0xFFFFFBEB),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: C.yellow, width: 1.5),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Image.asset(
+                      vInfo.imageAsset,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Icon(vInfo.fallbackIcon, size: 26, color: C.black),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(vInfo.displayName, style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15)),
+                        Text('$fromCity ${_isRoundTrip ? "⇄" : "➔"} $toCity', style: TextStyle(fontSize: 12, color: Colors.grey.shade700, fontWeight: FontWeight.w600)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const Divider(height: 20),
+              _summaryInfoRow('Booking Type', _selectedSeatOption),
+              if (pricing.maxSeats > 1)
+                _summaryInfoRow('Per Seat Rate', 'PKR ${pricing.perSeatFare}'),
+              _summaryInfoRow('Full Vehicle Rate', 'PKR ${pricing.fullFare}'),
+              const Divider(height: 18),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Seat-Wise Total Price', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 15)),
+                  Text(
+                    'PKR ${pricing.totalFare}',
+                    style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 20, color: C.black),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'Note: ShanGo Admin reviews and confirms the final amount after you confirm your ride.',
+                style: TextStyle(fontSize: 11.5, color: Colors.black87),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        PrimaryButton(
+          'Next: Review Details',
+          onTap: () => setState(() => _bookingStep = 4),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildConfirmDetailsStep() {
+    final vInfo = VehicleCatalog.byKey(_selectedVehicleKey);
+    final pricing = _seatWisePricing();
+    final fromCity = _isCustomRoute ? _customFromController.text.trim() : _selectedRoute.from;
+    final toCity = _isCustomRoute ? _customToController.text.trim() : _selectedRoute.to;
+    final pickup = _pickupAddressController.text.trim().isEmpty
+        ? '$fromCity City / Cantt Area'
+        : _pickupAddressController.text.trim();
+    final drop = _dropAddressController.text.trim().isEmpty
+        ? '$toCity Main City / Terminal'
+        : _dropAddressController.text.trim();
+    final timeStr = _formatTimeOfDay(_selectedTime);
+    final dateStr = '${_selectedDate.day}/${_selectedDate.month}/${_selectedDate.year}';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('5. Confirm Booking Details', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.grey.shade300),
+            boxShadow: const [BoxShadow(color: Colors.black12, blurRadius: 6, offset: Offset(0, 2))],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Image.asset(
+                      vInfo.imageAsset,
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => Icon(vInfo.fallbackIcon, size: 26, color: C.black),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(vInfo.displayName, style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 15)),
+                        Text(_selectedSeatOption, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.amber.shade900)),
+                      ],
+                    ),
+                  ),
+                  Text('PKR ${pricing.totalFare}', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+                ],
+              ),
+              const Divider(height: 20),
+              _summaryInfoRow('Route', '$fromCity ${_isRoundTrip ? "⇄" : "➔"} $toCity'),
+              _summaryInfoRow('Trip Type', _isRoundTrip ? 'Two Way (Round Trip)' : 'One Way'),
+              _summaryInfoRow('Pickup', pickup),
+              _summaryInfoRow('Dropoff', drop),
+              _summaryInfoRow('Departure', '$dateStr at $timeStr'),
+              if (_isRoundTrip)
+                _summaryInfoRow(
+                  'Return',
+                  '${_returnDate.day}/${_returnDate.month}/${_returnDate.year} at ${_formatTimeOfDay(_returnTime)}',
+                ),
+              _summaryInfoRow('Passenger', '${_nameController.text.trim().isEmpty ? "Passenger" : _nameController.text.trim()} (${_phoneController.text.trim()})'),
+              if (_notesController.text.trim().isNotEmpty)
+                _summaryInfoRow('Notes', _notesController.text.trim()),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        if (_submitting)
+          const Center(child: CircularProgressIndicator(color: C.yellow))
+        else
+          PrimaryButton(
+            'Confirm Ride',
+            onTap: _submitBooking,
+          ),
+      ],
+    );
+  }
+
+  Widget _summaryInfoRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 112,
+            child: Text(label, style: TextStyle(fontSize: 12, color: Colors.grey.shade600, fontWeight: FontWeight.w600)),
+          ),
+          Expanded(
+            child: Text(value, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: C.black)),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildBookingFormTab() {
     final timeStr = _formatTimeOfDay(_selectedTime);
     final dateStr = '${_selectedDate.day}/${_selectedDate.month}/${_selectedDate.year}';
@@ -865,44 +1404,12 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Banner
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: C.black,
-              borderRadius: BorderRadius.circular(18),
-              boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 8, offset: Offset(0, 3))],
-            ),
-            child: Row(
-              children: [
-                const CircleAvatar(
-                  backgroundColor: C.yellow,
-                  radius: 24,
-                  child: Icon(Icons.airport_shuttle, color: C.black, size: 28),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'On-Demand Intercity Rides',
-                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.w900, fontSize: 16),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Doorstep Pickup • Admin Confirmed Fare • Approved Drivers',
-                        style: TextStyle(color: Colors.white.withValues(alpha: 0.8), fontSize: 11),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-
-          // Trip Type Selector (One Way vs Two Way)
+          _buildStepIndicator(),
+          const SizedBox(height: 16),
+          if (_bookingStep == 0) _buildVehicleStep(),
+          if (_bookingStep == 1) _buildSeatsStep(),
+          if (_bookingStep == 2) ...[
+          // Step 3: Location, Date & Time
           const Text('Select Trip Type', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
           const SizedBox(height: 10),
 
@@ -1014,6 +1521,16 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                   rawFares.forEach((k, v) {
                     if (v is num) fares[k] = v.toInt();
                   });
+                  final Map<String, dynamic> rawSeatFares = (d['seatFares'] as Map<String, dynamic>?) ?? {};
+                  final Map<String, int> seatFares = {};
+                  rawSeatFares.forEach((k, v) {
+                    if (v is num) seatFares[k] = v.toInt();
+                  });
+                  final Map<String, dynamic> rawSeats = (d['totalSeats'] as Map<String, dynamic>?) ?? {};
+                  final Map<String, int> totalSeats = {};
+                  rawSeats.forEach((k, v) {
+                    if (v is num) totalSeats[k] = v.toInt();
+                  });
                   return CityRoute(
                     id: d['id'],
                     from: d['from'] ?? 'Bannu',
@@ -1026,6 +1543,8 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                       'Bike / Express': 2800,
                       'HiAce / 7-Seater': 9500,
                     },
+                    seatFares: seatFares,
+                    totalSeats: totalSeats,
                   );
                 }).toList();
               }
@@ -1115,108 +1634,6 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
           ],
 
           const SizedBox(height: 20),
-
-          // 2. Select Vehicle Type
-          const Text('2. Select Available Vehicle', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-          const SizedBox(height: 10),
-
-          StreamBuilder<List<Map<String, dynamic>>>(
-            stream: _rideService.streamIntercityVehicles(),
-            builder: (context, snapshot) {
-              List<VehicleOption> vehicles = vehicleTypes;
-              if (snapshot.hasData && snapshot.data!.isNotEmpty) {
-                vehicles = snapshot.data!.map((v) {
-                  final key = v['key'] ?? 'AC Sedan Car';
-                  IconData icon = Icons.directions_car_filled;
-                  if (key.toLowerCase().contains('bike')) {
-                    icon = Icons.two_wheeler;
-                  } else if (key.toLowerCase().contains('hiace') || key.toLowerCase().contains('van')) {
-                    icon = Icons.airport_shuttle;
-                  } else if (key.toLowerCase().contains('economy')) {
-                    icon = Icons.directions_car_outlined;
-                  }
-                  return VehicleOption(
-                    key: key,
-                    title: v['title'] ?? key,
-                    subtitle: v['subtitle'] ?? 'Intercity Vehicle',
-                    icon: icon,
-                    capacity: (v['capacity'] as num?)?.toInt() ?? 4,
-                  );
-                }).toList();
-              }
-
-              return Column(
-                children: vehicles.map((v) {
-                  final isSelected = _selectedVehicleKey == v.key;
-                  return InkWell(
-                    onTap: () {
-                      setState(() {
-                        _selectedVehicleKey = v.key;
-                      });
-                    },
-                    borderRadius: BorderRadius.circular(16),
-                    child: Container(
-                      margin: const EdgeInsets.only(bottom: 10),
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: isSelected ? C.yellow.withValues(alpha: 0.15) : Colors.white,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(
-                          color: isSelected ? C.yellow : Colors.grey.shade300,
-                          width: isSelected ? 2.2 : 1,
-                        ),
-                        boxShadow: [
-                          if (isSelected)
-                            BoxShadow(color: C.yellow.withValues(alpha: 0.2), blurRadius: 6, offset: const Offset(0, 2))
-                        ],
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: isSelected ? C.black : C.grey,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Icon(v.icon, color: isSelected ? C.yellow : C.black, size: 24),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(v.title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
-                                const SizedBox(height: 2),
-                                Text(v.subtitle, style: TextStyle(color: Colors.grey.shade600, fontSize: 11)),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: isSelected ? C.black : Colors.grey.shade100,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              'Admin Final Fare',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w800,
-                                color: isSelected ? C.yellow : Colors.black54,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                }).toList(),
-              );
-            },
-          ),
-
-          const SizedBox(height: 16),
 
           // 3. Select Travel Date & Fix Departure Time
           const Text('3. Departure Date & Time', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
@@ -1478,48 +1895,34 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
 
           const SizedBox(height: 20),
 
-          // 5. ADMIN FINAL FARE CONFIRMATION NOTICE
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: const Color(0xFFFFFBEB),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: C.yellow, width: 1.5),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: const BoxDecoration(color: C.black, shape: BoxShape.circle),
-                  child: const Icon(Icons.admin_panel_settings, color: C.yellow, size: 22),
-                ),
-                const SizedBox(width: 12),
-                const Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('Final Amount Set By Admin', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14.5)),
-                      SizedBox(height: 2),
-                      Text(
-                        'After you submit this booking, ShanGo Admin will review your route and notify you with the final confirmed amount and assigned driver.',
-                        style: TextStyle(fontSize: 12, color: Colors.black87, height: 1.35),
-                      ),
-                    ],
+          PrimaryButton(
+            'Next: View Seat-Wise Price',
+            onTap: () {
+              if (_phoneController.text.trim().isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Please enter your contact phone number.'),
+                    backgroundColor: Colors.red,
                   ),
-                ),
-              ],
-            ),
+                );
+                return;
+              }
+              if (_isCustomRoute &&
+                  (_customFromController.text.trim().isEmpty || _customToController.text.trim().isEmpty)) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Please enter both From and To cities.'),
+                    backgroundColor: Colors.red,
+                  ),
+                );
+                return;
+              }
+              setState(() => _bookingStep = 3);
+            },
           ),
-
-          const SizedBox(height: 22),
-
-          if (_submitting)
-            const Center(child: CircularProgressIndicator(color: C.yellow))
-          else
-            PrimaryButton(
-              'Submit City-to-City Booking',
-              onTap: _submitBooking,
-            ),
+          ],
+          if (_bookingStep == 3) _buildPriceStep(),
+          if (_bookingStep == 4) _buildConfirmDetailsStep(),
           const SizedBox(height: 30),
         ],
       ),
@@ -1647,7 +2050,7 @@ class _IntercityBookingScreenState extends State<IntercityBookingScreen> with Si
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '🗓 Departure: $dateStr at $timeStr • $vehicle',
+                    '🗓 Departure: $dateStr at $timeStr • ${VehicleCatalog.displayNameFor(vehicle)}${(data['seatSelection'] != null && data['seatSelection'].toString().isNotEmpty) ? " (${data['seatSelection']})" : ""}',
                     style: TextStyle(color: Colors.grey.shade800, fontSize: 13, fontWeight: FontWeight.w600),
                   ),
                   if (isRoundTrip && returnDate != null)

@@ -316,11 +316,15 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                         final allIntercity = intercitySnap.data ?? [];
 
                         // Map uid -> Active ride info (if on a ride)
+                        final now = DateTime.now();
                         final Map<String, Map<String, dynamic>> activeRidesByDriver = {};
                         for (final r in allRides) {
+                          final isFreshLocal = now.difference(r.createdAt).inHours <= 6;
                           if ((r.status == 'accepted' || r.status == 'started' || r.status == 'in_progress') &&
-                              r.riderId != null) {
+                              r.riderId != null &&
+                              isFreshLocal) {
                             activeRidesByDriver[r.riderId!] = {
+                              'id': r.id,
                               'type': 'local',
                               'pickup': r.pickupAddress,
                               'drop': r.dropAddress,
@@ -334,8 +338,16 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                         for (final b in allIntercity) {
                           final rId = b['riderId'] as String?;
                           final status = b['status'] as String?;
-                          if (rId != null && (status == 'assigned' || status == 'in_progress')) {
+                          final ts = b['assignedAt'] ?? b['createdAt'];
+                          final DateTime? tripTime = ts is Timestamp
+                              ? ts.toDate()
+                              : (ts is DateTime ? ts : null);
+                          final isFreshAssigned = status == 'assigned' &&
+                              tripTime != null &&
+                              now.difference(tripTime).inHours <= 48;
+                          if (rId != null && (status == 'in_progress' || isFreshAssigned)) {
                             activeRidesByDriver[rId] = {
+                              'id': b['id'],
                               'type': 'intercity',
                               'route': '${b["fromCity"] ?? "City"} ➔ ${b["toCity"] ?? "City"}',
                               'customerName': b['customerName'],
@@ -951,6 +963,47 @@ class _AdminFleetMapScreenState extends State<AdminFleetMapScreen> {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
+                  if (activeTrip['id'] != null) ...[
+                    const SizedBox(width: 8),
+                    InkWell(
+                      onTap: () async {
+                        final tripId = activeTrip['id'].toString();
+                        final uid = d['uid']?.toString();
+                        if (activeTrip['type'] == 'intercity') {
+                          await _rideService.updateIntercityBookingStatus(tripId, 'cancelled');
+                        } else {
+                          await _rideService.cancelRide(tripId);
+                        }
+                        if (uid != null && uid.isNotEmpty) {
+                          await FirebaseFirestore.instance
+                              .collection('online_riders')
+                              .doc(uid)
+                              .set({'isOnTrip': false, 'currentRideId': null}, SetOptions(merge: true));
+                        }
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Stuck trip cleared — driver is now free')),
+                          );
+                        }
+                      },
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade700,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Text(
+                          'Clear Trip',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

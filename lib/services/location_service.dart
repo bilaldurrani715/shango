@@ -246,7 +246,46 @@ class LocationService {
     } catch (e) {
       debugPrint('Reverse geocode notice: $e');
     }
-    return 'Current Location (${loc.latitude.toStringAsFixed(3)}, ${loc.longitude.toStringAsFixed(3)})';
+    return '${nearestCityLabel(loc)} (Current GPS)';
+  }
+
+  static bool isPlaceholderOrRawCoords(String? addr) {
+    final v = (addr ?? '').trim();
+    if (v.isEmpty) return true;
+    final lower = v.toLowerCase();
+    if (lower.contains('locating') || lower.contains('detecting') || lower.contains('unknown location')) {
+      return true;
+    }
+    // Matches raw lat/lng like "32.9861, 70.6042" or "Location (32.9861, 70.6042)"
+    if (RegExp(r'-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}').hasMatch(v)) {
+      return true;
+    }
+    return false;
+  }
+
+  static String nearestCityLabel(LatLng loc) {
+    const cities = <String, LatLng>{
+      'Bannu': LatLng(32.9861, 70.6042),
+      'Lakki Marwat': LatLng(32.6079, 70.9114),
+      'Karak': LatLng(33.1163, 71.0935),
+      'Dera Ismail Khan': LatLng(31.8327, 70.9024),
+      'Kohat': LatLng(33.5889, 71.4429),
+      'Peshawar': LatLng(34.0151, 71.5249),
+      'Mardan': LatLng(34.1986, 72.0404),
+      'Islamabad': LatLng(33.6844, 73.0479),
+      'Rawalpindi': LatLng(33.5651, 73.0169),
+      'Lahore': LatLng(31.5204, 74.3587),
+    };
+    String bestCity = 'Bannu';
+    double bestDist = double.infinity;
+    for (final entry in cities.entries) {
+      final d = getDistanceBetween(loc, entry.value);
+      if (d < bestDist) {
+        bestDist = d;
+        bestCity = entry.key;
+      }
+    }
+    return '$bestCity Area';
   }
 
   /// Extracts human-friendly street/area/city name and filters out cryptic Plus Codes (e.g. XJM4+49F)
@@ -950,11 +989,11 @@ class LocationService {
         // Reverse geocode to get human-friendly address
         String address = await getAddressFromCoordinates(extractedLoc);
         if (address.isEmpty || address.contains('Unknown Location')) {
-          address = 'Location (${extractedLoc.latitude.toStringAsFixed(4)}, ${extractedLoc.longitude.toStringAsFixed(4)})';
+          address = '${nearestCityLabel(extractedLoc)} (Pinned Location)';
         }
         return PlaceItem(
           name: address,
-          subtitle: '${extractedLoc.latitude.toStringAsFixed(5)}, ${extractedLoc.longitude.toStringAsFixed(5)}',
+          subtitle: 'Selected Map Pin',
           location: extractedLoc,
         );
       }

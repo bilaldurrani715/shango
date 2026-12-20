@@ -4,8 +4,8 @@ const admin = require('firebase-admin');
 admin.initializeApp();
 const db = admin.firestore();
 
-// Maximum dispatch radius in kilometers (7 km)
-const MAX_RADIUS_KM = 7.0;
+// Maximum dispatch radius in kilometers (5 km)
+const MAX_RADIUS_KM = 5.0;
 // Maximum request validity in seconds (90s matching passenger searching screen)
 const RIDE_TTL_SECONDS = 90;
 
@@ -214,6 +214,10 @@ exports.onRideCreated = functions.firestore
         }
         if (userData.isApproved === false) {
           console.log(`[onRideCreated] Rider ${uid} is not approved. Skipping.`);
+          continue;
+        }
+        if ((Number(userData.walletBalance) || 0) <= 0) {
+          console.log(`[onRideCreated] Rider ${uid} has zero walletBalance (${userData.walletBalance || 0}). Skipping.`);
           continue;
         }
 

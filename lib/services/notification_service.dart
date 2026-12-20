@@ -6,6 +6,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import '../models/vehicle_catalog.dart';
 import '../screens/admin_panel.dart';
 import '../screens/incoming_ride_screen.dart';
 import '../screens/intercity_screen.dart';
@@ -79,6 +80,10 @@ class NotificationService {
 
   /// Stream for foreground incoming ride alerts
   static final StreamController<Map<String, dynamic>> incomingRideStream =
+      StreamController<Map<String, dynamic>>.broadcast();
+
+  /// Stream for live web in-browser admin alert banners
+  static final StreamController<Map<String, dynamic>> webAlertStream =
       StreamController<Map<String, dynamic>>.broadcast();
 
   final FirebaseFirestore _firestore = FirebaseFirestore.instance;
@@ -189,7 +194,7 @@ class NotificationService {
       return;
     }
 
-    if (t == 'driver_registered') {
+    if (t == 'driver_registered' || t == 'vehicle_change_request' || t == 'wallet_recharge_request') {
       nav.push(MaterialPageRoute(builder: (_) => const AdminPanelScreen(initialTabIndex: 1)));
       return;
     }
@@ -253,6 +258,11 @@ class NotificationService {
       navigatorKey = navKey;
     }
     if (_isInitialized) return;
+    if (kIsWeb) {
+      _isInitialized = true;
+      debugPrint('NotificationService initialized in Web mode (Firestore live alerts enabled).');
+      return;
+    }
 
     try {
       // 1. Request Push Notification permissions (Android 13+ & iOS)
@@ -416,6 +426,7 @@ class NotificationService {
     required String distanceKm,
     String? vehicleLabel,
   }) async {
+    if (kIsWeb) return;
     try {
       final notifId = (rideId.hashCode.abs()) % 1000000;
       final vLabel = (vehicleLabel != null && vehicleLabel.isNotEmpty) ? vehicleLabel : 'Ride';
@@ -461,6 +472,7 @@ class NotificationService {
   /// Save FCM Device Token to Firestore users, deduplicate across accounts on the same phone,
   /// and keep online_riders clean for non-rider accounts.
   Future<void> saveUserFcmToken(String uid, {String? customToken}) async {
+    if (kIsWeb) return;
     try {
       final token = customToken ?? await _fcm.getToken();
       if (token != null && token.isNotEmpty) {
@@ -494,7 +506,6 @@ class NotificationService {
             batch.set(
               doc.reference,
               {
-                'isOnline': false,
                 'fcmToken': FieldValue.delete(),
               },
               SetOptions(merge: true),
@@ -549,6 +560,7 @@ class NotificationService {
     required String body,
     String? payload,
   }) async {
+    if (kIsWeb) return;
     try {
       final notifId = id ?? DateTime.now().millisecondsSinceEpoch.remainder(100000);
       final androidDetails = AndroidNotificationDetails(
@@ -599,11 +611,22 @@ class NotificationService {
           if (createdAt == null || createdAt.isAfter(initTime)) {
             final nType = (n['type'] ?? (isAdmin ? 'admin' : 'general')).toString();
             final refId = (n['referenceId'] ?? '').toString();
-            showLocalNotification(
-              title: n['title'] ?? 'ShanGo Alert',
-              body: n['body'] ?? '',
-              payload: '$nType:$refId',
-            );
+            final title = (n['title'] ?? 'ShanGo Alert').toString();
+            final body = (n['body'] ?? '').toString();
+            if (kIsWeb) {
+              webAlertStream.add({
+                'title': title,
+                'body': body,
+                'type': nType,
+                'referenceId': refId,
+              });
+            } else {
+              showLocalNotification(
+                title: title,
+                body: body,
+                payload: '$nType:$refId',
+              );
+            }
           }
         }
       }
@@ -926,13 +949,41 @@ class NotificationService {
     required String fromCity,
     required String toCity,
     int? fare,
+    int? estimatedSeatFare,
     String? vehicleType,
+    String? seatSelection,
     required String bookingId,
   }) async {
-    final title = '🛣️ New Intercity Booking: $fromCity ➔ $toCity';
-    final vehicleStr = (vehicleType != null && vehicleType.isNotEmpty) ? vehicleType : 'Vehicle';
-    final fareNote = (fare != null && fare > 0) ? ' (Final Fare: PKR $fare)' : ' • Final fare & driver assignment needed.';
-    final body = '$passengerName booked $vehicleStr ($fromCity ➔ $toCity)$fareNote Tap to confirm booking & assign driver.';
+    final vInfo = VehicleCatalog.byKey(vehicleType ?? 'Car');
+    String emoji = '🚘';
+    switch (vInfo.key) {
+      case 'Ambulance':
+        emoji = '🚑';
+        break;
+      case 'Truck':
+        emoji = '🚛';
+        break;
+      case 'Bus':
+        emoji = '🚌';
+        break;
+      case 'Wagon':
+        emoji = '🚐';
+        break;
+      default:
+        emoji = '🚘';
+    }
+    final seatTag = (seatSelection != null && seatSelection.trim().isNotEmpty) ? ' ($seatSelection)' : '';
+    final title = '$emoji ${vInfo.displayName}$seatTag: $fromCity ➔ $toCity';
+
+    String fareNote;
+    if (fare != null && fare > 0) {
+      fareNote = ' • Final Fare: PKR $fare.';
+    } else if (estimatedSeatFare != null && estimatedSeatFare > 0) {
+      fareNote = ' • Est. Seat Price: PKR $estimatedSeatFare.';
+    } else {
+      fareNote = ' • Final fare & driver assignment needed.';
+    }
+    final body = '$passengerName booked ${vInfo.displayName}$seatTag ($fromCity ➔ $toCity)$fareNote Tap to confirm booking & assign driver.';
 
     await sendNotification(
       recipientUid: 'admin',
@@ -944,7 +995,10 @@ class NotificationService {
       extraData: {
         'fromCity': fromCity,
         'toCity': toCity,
-        'vehicleType': vehicleStr,
+        'vehicleType': vInfo.key,
+        'vehicleLabel': vInfo.displayName,
+        if (seatSelection != null) 'seatSelection': seatSelection,
+        if (estimatedSeatFare != null) 'estimatedSeatFare': estimatedSeatFare,
         'bookingId': bookingId,
       },
     );
@@ -996,6 +1050,49 @@ class NotificationService {
       body: body,
       type: 'driver_declined_intercity',
       referenceId: bookingId,
+    );
+  }
+
+  /// Notify Admin: Driver requested to change vehicle details
+  Future<void> notifyAdminVehicleChangeRequest({
+    required String driverName,
+    required String driverPhone,
+    required String oldVehicle,
+    required String newVehicle,
+    required String uid,
+  }) async {
+    final title = '🚘 Vehicle Change Request: $driverName';
+    final body = '$driverName ($driverPhone) requested to change vehicle from [$oldVehicle] to [$newVehicle]. Approve in Admin Panel.';
+
+    await sendNotification(
+      recipientUid: 'admin',
+      recipientRole: 'admin',
+      title: title,
+      body: body,
+      type: 'vehicle_change_request',
+      referenceId: uid,
+    );
+  }
+
+  /// Notify Driver: Vehicle change request Approved or Rejected by Admin
+  Future<void> notifyDriverVehicleChangeResult({
+    required String driverUid,
+    required bool approved,
+    required String vehicleSummary,
+    String? reason,
+  }) async {
+    final title = approved ? '✅ Vehicle Change Approved!' : '❌ Vehicle Change Declined';
+    final body = approved
+        ? 'Admin approved your new vehicle details ($vehicleSummary). Your driver profile is now updated!'
+        : 'Admin declined your vehicle change request ($vehicleSummary).${reason != null && reason.isNotEmpty ? " Reason: $reason" : ""}';
+
+    await sendNotification(
+      recipientUid: driverUid,
+      recipientRole: 'rider',
+      title: title,
+      body: body,
+      type: approved ? 'vehicle_change_approved' : 'vehicle_change_rejected',
+      referenceId: driverUid,
     );
   }
 
@@ -1112,5 +1209,51 @@ class NotificationService {
         referenceId: bookingId,
       );
     }
+  }
+
+  /// Notify Driver: Wallet balance credited, adjusted, or deducted by Admin
+  Future<void> notifyDriverWalletUpdated({
+    required String driverUid,
+    required int newBalance,
+    required String actionSummary,
+    String? note,
+  }) async {
+    final bool hasBalance = newBalance > 0;
+    final title = hasBalance
+        ? '💳 Wallet Updated: PKR $newBalance'
+        : '⚠️ Wallet Balance PKR 0 — Charge Account';
+    final body = '$actionSummary. Current Account Balance: PKR $newBalance.'
+        '${!hasBalance ? " Please charge your account to receive ride requests." : ""}'
+        '${(note != null && note.isNotEmpty) ? "\nNote: $note" : ""}';
+
+    await sendNotification(
+      recipientUid: driverUid,
+      recipientRole: 'rider',
+      title: title,
+      body: body,
+      type: 'wallet_updated',
+      referenceId: driverUid,
+    );
+  }
+
+  /// Notify Admin: Driver requested a manual wallet recharge
+  Future<void> notifyAdminWalletManualRequest({
+    required String driverUid,
+    required String driverName,
+    required String driverPhone,
+    int? requestedAmount,
+  }) async {
+    final amtStr = (requestedAmount != null && requestedAmount > 0) ? ' (PKR $requestedAmount)' : '';
+    final title = '💰 Wallet Recharge Request$amtStr: $driverName';
+    final body = '$driverName ($driverPhone) requested a manual account recharge$amtStr. Open Riders & Approval to update their wallet balance.';
+
+    await sendNotification(
+      recipientUid: 'admin',
+      recipientRole: 'admin',
+      title: title,
+      body: body,
+      type: 'wallet_recharge_request',
+      referenceId: driverUid,
+    );
   }
 }

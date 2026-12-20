@@ -34,6 +34,8 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
   bool _loading = true;
   bool _isAccepting = false;
   String? _statusNotice;
+  String? _resolvedPickup;
+  String? _resolvedDrop;
 
   // Countdown timer for request freshness (up to 45 seconds remaining)
   Timer? _countdownTimer;
@@ -68,6 +70,17 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
         _ride = ride;
         _loading = false;
       });
+
+      if (_resolvedPickup == null && LocationService.isPlaceholderOrRawCoords(ride.pickupAddress)) {
+        LocationService.getAddressFromCoordinates(ride.pickupLocation).then((addr) {
+          if (mounted) setState(() => _resolvedPickup = addr);
+        });
+      }
+      if (_resolvedDrop == null && LocationService.isPlaceholderOrRawCoords(ride.dropAddress)) {
+        LocationService.getAddressFromCoordinates(ride.dropLocation).then((addr) {
+          if (mounted) setState(() => _resolvedDrop = addr);
+        });
+      }
 
       // Calculate real remaining seconds based on ride creation time
       final now = DateTime.now();
@@ -505,9 +518,12 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
                                     ),
                                     const SizedBox(height: 3),
                                     Text(
-                                      ride?.pickupAddress.isNotEmpty == true
-                                          ? ride!.pickupAddress
-                                          : 'Pickup Point',
+                                      _resolvedPickup ??
+                                          (!LocationService.isPlaceholderOrRawCoords(ride?.pickupAddress)
+                                              ? ride!.pickupAddress
+                                              : (ride != null
+                                                  ? LocationService.nearestCityLabel(ride.pickupLocation)
+                                                  : 'Pickup Point')),
                                       style: const TextStyle(
                                         color: Colors.white,
                                         fontSize: 14,
@@ -556,9 +572,12 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
                                     ),
                                     const SizedBox(height: 3),
                                     Text(
-                                      ride?.dropAddress.isNotEmpty == true
-                                          ? ride!.dropAddress
-                                          : 'Drop Destination',
+                                      _resolvedDrop ??
+                                          (!LocationService.isPlaceholderOrRawCoords(ride?.dropAddress)
+                                              ? ride!.dropAddress
+                                              : (ride != null
+                                                  ? LocationService.nearestCityLabel(ride.dropLocation)
+                                                  : 'Drop Destination')),
                                       style: const TextStyle(
                                         color: Colors.white,
                                         fontSize: 14,

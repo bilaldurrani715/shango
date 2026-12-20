@@ -2,8 +2,10 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/notification_service.dart';
+import '../services/ride_service.dart';
 import '../theme.dart';
 import 'admin_panel.dart';
 import 'intercity_screen.dart';
@@ -250,10 +252,14 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       iconData = Icons.verified_user;
       iconColor = const Color(0xFF1E40AF);
       iconBg = const Color(0xFFDBEAFE);
-    } else if (type == 'driver_registered' || type == 'role_switch_request') {
+    } else if (type == 'driver_registered' || type == 'role_switch_request' || type == 'vehicle_change_request') {
       iconData = Icons.badge;
       iconColor = const Color(0xFF6B21A8);
       iconBg = const Color(0xFFF3E8FF);
+    } else if (type == 'vehicle_change_approved' || type == 'vehicle_change_rejected') {
+      iconData = Icons.published_with_changes_rounded;
+      iconColor = type == 'vehicle_change_approved' ? const Color(0xFF166534) : const Color(0xFF991B1B);
+      iconBg = type == 'vehicle_change_approved' ? const Color(0xFFDCFCE7) : const Color(0xFFFEE2E2);
     } else if (type == 'intercity_booking') {
       iconData = Icons.alt_route;
       iconColor = const Color(0xFF0369A1);
@@ -285,11 +291,19 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Notification Icon
+              // Notification Icon (shows real vehicle PNG when intercity_booking includes vehicleType)
               Container(
-                padding: const EdgeInsets.all(10),
+                width: 42,
+                height: 42,
+                padding: const EdgeInsets.all(6),
                 decoration: BoxDecoration(color: iconBg, shape: BoxShape.circle),
-                child: Icon(iconData, color: iconColor, size: 20),
+                child: (type == 'intercity_booking' && notif['vehicleType'] != null)
+                    ? Image.asset(
+                        VehicleCatalog.imageAssetFor(notif['vehicleType']?.toString()),
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Icon(iconData, color: iconColor, size: 20),
+                      )
+                    : Icon(iconData, color: iconColor, size: 20),
               ),
               const SizedBox(width: 12),
 
@@ -449,6 +463,23 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       return;
     }
 
+    // 3b. Vehicle Change Request (Driver requesting vehicle info update)
+    if (type == 'vehicle_change_request') {
+      if (widget.isAdminView) {
+        if (referenceId.isNotEmpty) {
+          _showVehicleChangeApprovalModal(referenceId);
+        } else {
+          Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => const AdminPanelScreen(initialTabIndex: 1),
+            ),
+          );
+        }
+      }
+      return;
+    }
+
     // 4. Trip Assigned (For Driver)
     if (type == 'trip_assigned') {
       Navigator.push(
@@ -490,7 +521,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
           _showRoleSwitchDetailsModal(referenceId);
           return;
         } else {
-          _showDriverDetailsModal(referenceId);
+          final rawText = '${notif['title'] ?? ''} ${notif['body'] ?? ''}';
+          final match = RegExp(r'PKR\s*([\d,]+)', caseSensitive: false).firstMatch(rawText);
+          final parsedAmt = match != null ? int.tryParse(match.group(1)!.replaceAll(',', '')) : null;
+          _showDriverDetailsModal(referenceId, prefillWalletAmount: parsedAmt);
           return;
         }
       }
@@ -574,7 +608,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             final dropCoords = data['dropCoordinates'] as Map<String, dynamic>?;
             final departureDate = data['scheduledDate'] ?? data['departureDate'] ?? 'On-Demand';
             final departureTime = data['scheduledTime'] ?? data['departureTime'] ?? '';
-            final vehicleType = data['vehicleType'] ?? 'Standard Car';
+            final vehicleType = data['vehicleType'] ?? 'Car';
+            final seatSelection = (data['seatSelection'] ?? '').toString().trim();
+            final standardFare = (data['standardFare'] as num?)?.toInt() ?? 0;
+            final vInfo = VehicleCatalog.byKey(vehicleType.toString());
             final status = (data['status'] as String?) ?? 'scheduled';
 
             final riderName = data['riderName'] as String?;
@@ -604,7 +641,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Text(
+                             Text(
                               '$fromCity ➔ $toCity',
                               style: const TextStyle(
                                   fontWeight: FontWeight.w900, fontSize: 18),
@@ -612,7 +649,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                               overflow: TextOverflow.ellipsis,
                             ),
                             Text(
-                              'Date: $departureDate $departureTime • Vehicle: $vehicleType',
+                              'Date: $departureDate $departureTime',
                               style: TextStyle(
                                   fontSize: 11.5, color: Colors.grey.shade600),
                               maxLines: 1,
@@ -644,6 +681,52 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                         ),
                       ),
                     ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFFFBEB),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: C.yellow, width: 1.5),
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 44,
+                          height: 44,
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Image.asset(
+                            vInfo.imageAsset,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, __, ___) => Icon(vInfo.fallbackIcon, size: 24, color: C.black),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Vehicle: ${vInfo.displayName}',
+                                style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: C.black),
+                              ),
+                              Text(
+                                '${seatSelection.isNotEmpty ? "Seats: $seatSelection" : "Intercity Trip"}${standardFare > 0 ? " • Est. Price: PKR $standardFare" : ""}',
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.amber.shade900),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 const Divider(height: 20),
@@ -1452,16 +1535,167 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     );
   }
 
+  void _showVehicleChangeApprovalModal(String uid) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 560),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (modalCtx) => Padding(
+        padding: EdgeInsets.fromLTRB(20, 16, 20, MediaQuery.of(modalCtx).viewInsets.bottom + 24),
+        child: StreamBuilder<DocumentSnapshot>(
+          stream: FirebaseFirestore.instance.collection('users').doc(uid).snapshots(),
+          builder: (context, snap) {
+            if (!snap.hasData) {
+              return const SizedBox(height: 160, child: Center(child: CircularProgressIndicator(color: C.yellow)));
+            }
+            final data = (snap.data?.data() as Map<String, dynamic>?) ?? {};
+            final name = (data['name'] ?? 'Driver').toString();
+            final phone = (data['phone'] ?? '').toString();
+            final curType = VehicleCatalog.normalizeKey(data['vehicleType']?.toString());
+            final curModel = (data['vehicleModel'] ?? '').toString();
+            final curPlate = (data['plateNumber'] ?? '').toString();
+
+            final req = data['vehicleChangeRequest'] as Map<String, dynamic>?;
+            final status = (req?['status'] ?? '').toString();
+            final reqType = VehicleCatalog.normalizeKey(req?['requestedVehicleType']?.toString() ?? curType);
+            final reqModel = (req?['requestedVehicleModel'] ?? '').toString();
+            final reqPlate = (req?['requestedPlateNumber'] ?? '').toString();
+            final reqInfo = VehicleCatalog.byKey(reqType);
+            final summaryText = '${reqInfo.displayName} • $reqModel ($reqPlate)';
+
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    SizedBox(
+                      width: 38,
+                      height: 38,
+                      child: Image.asset(
+                        reqInfo.imageAsset,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Icon(reqInfo.fallbackIcon, size: 24, color: C.black),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Vehicle Change: $name', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+                          if (phone.isNotEmpty)
+                            Text(phone, style: TextStyle(fontSize: 12.5, color: Colors.grey.shade600)),
+                        ],
+                      ),
+                    ),
+                    IconButton(onPressed: () => Navigator.pop(modalCtx), icon: const Icon(Icons.close)),
+                  ],
+                ),
+                const Divider(height: 20),
+                Text(
+                  'Current Approved: ${VehicleCatalog.displayNameFor(curType)} • $curModel ($curPlate)',
+                  style: TextStyle(fontSize: 13, color: Colors.grey.shade700, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFFBEB),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: C.yellow, width: 1.5),
+                  ),
+                  child: Text(
+                    'Requested New Vehicle:\n$summaryText',
+                    style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: C.black),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                if (status != 'pending')
+                  Center(
+                    child: Text(
+                      'Status: ${status.isEmpty ? "Resolved" : status.toUpperCase()}',
+                      style: const TextStyle(fontWeight: FontWeight.w800, color: Colors.black54),
+                    ),
+                  )
+                else
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF10B981),
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                          icon: const Icon(Icons.check_circle_outline, size: 18),
+                          label: const Text('Approve Change', style: TextStyle(fontWeight: FontWeight.w800)),
+                          onPressed: () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            await _authService.approveVehicleChangeRequest(uid);
+                            await _notifService.notifyDriverVehicleChangeResult(
+                              driverUid: uid,
+                              approved: true,
+                              vehicleSummary: summaryText,
+                            );
+                            if (modalCtx.mounted) Navigator.pop(modalCtx);
+                            messenger.showSnackBar(
+                              SnackBar(content: Text('Approved vehicle change for $name!'), backgroundColor: Colors.green),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.red.shade700,
+                            side: BorderSide(color: Colors.red.shade300),
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                          icon: const Icon(Icons.close, size: 18),
+                          label: const Text('Reject', style: TextStyle(fontWeight: FontWeight.w800)),
+                          onPressed: () async {
+                            final messenger = ScaffoldMessenger.of(context);
+                            await _authService.rejectVehicleChangeRequest(uid);
+                            await _notifService.notifyDriverVehicleChangeResult(
+                              driverUid: uid,
+                              approved: false,
+                              vehicleSummary: summaryText,
+                            );
+                            if (modalCtx.mounted) Navigator.pop(modalCtx);
+                            messenger.showSnackBar(
+                              SnackBar(content: Text('Rejected vehicle change for $name.'), backgroundColor: Colors.orange.shade800),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   // ==========================================
   // MODAL 3: DRIVER REGISTRATION & APPROVAL
   // ==========================================
-  void _showDriverDetailsModal(String uid) {
+  void _showDriverDetailsModal(String uid, {int? prefillWalletAmount}) {
+    final walletCtrl = TextEditingController(text: '${prefillWalletAmount ?? 1000}');
+    bool isCrediting = false;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => Container(
-        height: MediaQuery.of(context).size.height * 0.75,
+        height: MediaQuery.of(context).size.height * 0.82,
         decoration: const BoxDecoration(
           color: Colors.white,
           borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
@@ -1514,6 +1748,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             final vehicleType = user['vehicleType'] ?? 'Bike';
             final vehicleModel = user['vehicleModel'] ?? '';
             final plateNumber = user['plateNumber'] ?? '';
+            final int walletBalance = ((user['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
 
             return Column(
               children: [
@@ -1656,6 +1891,124 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                           ],
                         ),
                       ),
+                      const SizedBox(height: 14),
+                      StatefulBuilder(
+                        builder: (walletCtx, setWalletState) {
+                          return Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: C.black,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    const Row(
+                                      children: [
+                                        Icon(Icons.account_balance_wallet_rounded, color: C.yellow, size: 18),
+                                        SizedBox(width: 6),
+                                        Text(
+                                          'Driver Wallet',
+                                          style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w700, fontSize: 12.5),
+                                        ),
+                                      ],
+                                    ),
+                                    Text(
+                                      'PKR $walletBalance',
+                                      style: const TextStyle(color: C.yellow, fontWeight: FontWeight.w900, fontSize: 16),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [500, 1000, 2000, 5000].map((amt) {
+                                    return ActionChip(
+                                      label: Text('+$amt', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 11.5)),
+                                      backgroundColor: Colors.white,
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () => setWalletState(() => walletCtrl.text = '$amt'),
+                                    );
+                                  }).toList(),
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: TextField(
+                                        controller: walletCtrl,
+                                        keyboardType: TextInputType.number,
+                                        style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: C.black),
+                                        decoration: InputDecoration(
+                                          prefixText: 'PKR ',
+                                          isDense: true,
+                                          filled: true,
+                                          fillColor: Colors.white,
+                                          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                                          border: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(10),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    ElevatedButton.icon(
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: C.yellow,
+                                        foregroundColor: C.black,
+                                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                      ),
+                                      icon: const Icon(Icons.add_circle_outline, size: 18),
+                                      label: Text(
+                                        isCrediting ? 'Adding…' : 'Add Amount',
+                                        style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12.5),
+                                      ),
+                                      onPressed: isCrediting
+                                          ? null
+                                          : () async {
+                                              final amt = int.tryParse(walletCtrl.text.trim()) ?? 0;
+                                              if (amt <= 0) {
+                                                ScaffoldMessenger.of(context).showSnackBar(
+                                                  const SnackBar(
+                                                    content: Text('Enter a valid amount greater than 0'),
+                                                    backgroundColor: Colors.red,
+                                                  ),
+                                                );
+                                                return;
+                                              }
+                                              setWalletState(() => isCrediting = true);
+                                              final messenger = ScaffoldMessenger.of(context);
+                                              final newBal = await RideService().creditDriverWallet(
+                                                driverUid: uid,
+                                                amount: amt,
+                                                source: 'manual_admin',
+                                                note: 'Manual recharge by Admin (+PKR $amt)',
+                                              );
+                                              if (walletCtx.mounted) {
+                                                setWalletState(() => isCrediting = false);
+                                              }
+                                              messenger.showSnackBar(
+                                                SnackBar(
+                                                  content: Text('Added PKR $amt to $name\'s wallet (New balance: PKR $newBal)'),
+                                                  backgroundColor: Colors.green.shade800,
+                                                  behavior: SnackBarBehavior.floating,
+                                                ),
+                                              );
+                                            },
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
                     ],
                   ),
                 ),
@@ -1708,8 +2061,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                             Navigator.push(
                               context,
                               MaterialPageRoute(
-                                builder: (_) =>
-                                    const AdminPanelScreen(initialTabIndex: 1),
+                                builder: (_) => AdminPanelScreen(
+                                  initialTabIndex: 1,
+                                  initialRiderSearch: name,
+                                ),
                               ),
                             );
                           },

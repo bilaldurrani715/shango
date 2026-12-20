@@ -1,12 +1,15 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_analytics/firebase_analytics.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'firebase_options.dart';
 import 'services/notification_service.dart';
 import 'services/connectivity_service.dart';
 import 'services/app_version_service.dart';
 import 'theme.dart';
 import 'screens/auth.dart';
+import 'screens/web_admin_gate.dart';
 import 'widgets/app_update_gate.dart';
 
 final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
@@ -14,8 +17,12 @@ final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
-    await Firebase.initializeApp();
-    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+    await Firebase.initializeApp(
+      options: WebFirebaseOptions.currentPlatformOrNull,
+    );
+    if (!kIsWeb) {
+      FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+    }
     await FirebaseAnalytics.instance.logAppOpen();
     await NotificationService().initialize(navKey: appNavigatorKey);
     ConnectivityService().initialize();
@@ -38,6 +45,6 @@ class ShanGoApp extends StatelessWidget {
         builder: (context, child) => AppUpdateGate(
           child: child ?? const SizedBox.shrink(),
         ),
-        home: const SplashScreen(),
+        home: kIsWeb ? const WebAdminGate() : const SplashScreen(),
       );
 }

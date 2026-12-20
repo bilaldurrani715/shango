@@ -1,6 +1,6 @@
 {
   "hosting": {
-    "public": "web",
+    "public": "build/web",
     "ignore": [
       "firebase.json",
       "**/.*",
@@ -10,6 +10,10 @@
       {
         "source": "/privacy-policy",
         "destination": "/privacy-policy.html"
+      },
+      {
+        "source": "**",
+        "destination": "/index.html"
       }
     ]
   },

@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -16,7 +19,12 @@ import 'rider_dashboard_screen.dart';
 
 class AdminPanelScreen extends StatefulWidget {
   final int initialTabIndex;
-  const AdminPanelScreen({super.key, this.initialTabIndex = 0});
+  final String? initialRiderSearch;
+  const AdminPanelScreen({
+    super.key,
+    this.initialTabIndex = 0,
+    this.initialRiderSearch,
+  });
 
   @override
   State<AdminPanelScreen> createState() => _AdminPanelScreenState();
@@ -35,8 +43,32 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
   final FocusNode _riderSearchFocusNode = FocusNode();
   final FocusNode _passengerSearchFocusNode = FocusNode();
 
-  // Configurable owner commission percentage (default 15%)
+  // Configurable owner commission percentage (synced with Firestore app_settings/local_pricing)
   double _ownerCommissionPercent = 15.0;
+  final TextEditingController _commissionController = TextEditingController(text: '15');
+  StreamSubscription<Map<String, dynamic>>? _pricingSub;
+
+  String _formatCommission(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(1);
+
+  Future<void> _saveCommissionPercent(double value) async {
+    final clamped = value.clamp(0.0, 100.0);
+    setState(() {
+      _ownerCommissionPercent = clamped;
+      _commissionController.text = _formatCommission(clamped);
+    });
+    await _rideService.updateLocalPricing(commissionPercent: clamped);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Owner commission saved: ${_formatCommission(clamped)}%'),
+          backgroundColor: Colors.green.shade700,
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
 
   @override
   void initState() {
@@ -46,11 +78,28 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
       vsync: this,
       initialIndex: widget.initialTabIndex.clamp(0, 5),
     );
+    if (widget.initialRiderSearch != null && widget.initialRiderSearch!.trim().isNotEmpty) {
+      _riderSearchController.text = widget.initialRiderSearch!.trim();
+    }
+    _tabController.addListener(() {
+      if (mounted) setState(() {});
+    });
+    _pricingSub = _rideService.streamLocalPricing().listen((pricing) {
+      final comm = (pricing['commissionPercent'] as num?)?.toDouble();
+      if (comm != null && mounted && comm != _ownerCommissionPercent) {
+        setState(() {
+          _ownerCommissionPercent = comm;
+          _commissionController.text = _formatCommission(comm);
+        });
+      }
+    });
     NotificationService().startLiveNotificationListener('admin', isAdmin: true);
   }
 
   @override
   void dispose() {
+    _pricingSub?.cancel();
+    _commissionController.dispose();
     _tabController.dispose();
     _riderSearchController.dispose();
     _passengerSearchController.dispose();
@@ -105,8 +154,382 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     }
   }
 
+  static const List<({String title, String subtitle, IconData icon})> _navMeta = [
+    (title: 'Dashboard & Revenue', subtitle: 'Executive metrics, revenue & recent rides', icon: Icons.analytics_outlined),
+    (title: 'Riders & Approval', subtitle: 'Approve drivers, inspect GPS & manage fleet', icon: Icons.two_wheeler),
+    (title: 'Passengers & Users', subtitle: 'Manage passenger accounts, roles & admin access', icon: Icons.people_outline),
+    (title: 'Account Switches', subtitle: 'Review passenger ↔ driver switch requests', icon: Icons.swap_horiz_rounded),
+    (title: 'Intercity Dispatch', subtitle: 'Set final fares, assign drivers & track city trips', icon: Icons.alt_route),
+    (title: 'Pricing & Helpline', subtitle: 'Configure per-vehicle fares, routes & support', icon: Icons.tune),
+  ];
+
+  Widget _buildResponsiveCardList({
+    required int itemCount,
+    required IndexedWidgetBuilder itemBuilder,
+    EdgeInsets padding = const EdgeInsets.all(16),
+    double spacing = 14,
+  }) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 850) {
+          return ListView.separated(
+            padding: padding,
+            itemCount: itemCount,
+            separatorBuilder: (_, __) => SizedBox(height: spacing),
+            itemBuilder: itemBuilder,
+          );
+        }
+
+        const colGap = 16.0;
+        final available = (constraints.maxWidth - padding.horizontal - colGap).clamp(300.0, 2000.0);
+        final cardWidth = available / 2;
+        return SingleChildScrollView(
+          padding: padding,
+          child: Wrap(
+            spacing: colGap,
+            runSpacing: spacing,
+            children: List.generate(
+              itemCount,
+              (index) => SizedBox(
+                width: cardWidth,
+                child: itemBuilder(context, index),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildWebDesktopShell(BuildContext context) {
+    final activeIdx = _tabController.index.clamp(0, 5);
+    final activeMeta = _navMeta[activeIdx];
+    final adminEmail = FirebaseAuth.instance.currentUser?.email ?? 'Admin';
+
+    return Scaffold(
+      backgroundColor: const Color(0xFFF3F4F6),
+      body: Row(
+        children: [
+          // Persistent Dark Web Sidebar
+          Container(
+            width: 264,
+            color: const Color(0xFF111827),
+            child: Column(
+              children: [
+                // Brand Header
+                Container(
+                  padding: const EdgeInsets.fromLTRB(20, 22, 20, 18),
+                  decoration: BoxDecoration(
+                    border: Border(bottom: BorderSide(color: Colors.white.withValues(alpha: 0.08))),
+                  ),
+                  child: Row(
+                    children: [
+                      const Logo(size: 34),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'ShanGo',
+                              style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w900),
+                            ),
+                            Container(
+                              margin: const EdgeInsets.only(top: 3),
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: C.yellow.withValues(alpha: 0.18),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: const Text(
+                                'WEB ADMIN CONSOLE',
+                                style: TextStyle(color: C.yellow, fontSize: 9.5, fontWeight: FontWeight.w800, letterSpacing: 0.6),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // Main Section Navigation
+                Expanded(
+                  child: StreamBuilder<List<Map<String, dynamic>>>(
+                    stream: _authService.streamSwitchRequests(),
+                    builder: (context, switchSnap) {
+                      final pendingSwitchCount = switchSnap.data?.length ?? 0;
+                      return ListView(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                            child: Text(
+                              'MANAGEMENT',
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.45),
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.9,
+                              ),
+                            ),
+                          ),
+                          for (int i = 0; i < _navMeta.length; i++) ...[
+                            _buildSidebarNavTile(
+                              icon: _navMeta[i].icon,
+                              label: _navMeta[i].title,
+                              selected: activeIdx == i,
+                              badgeCount: i == 3 ? pendingSwitchCount : 0,
+                              onTap: () {
+                                _tabController.animateTo(i);
+                                setState(() {});
+                              },
+                            ),
+                          ],
+                          const SizedBox(height: 14),
+                          Divider(color: Colors.white.withValues(alpha: 0.08)),
+                          const SizedBox(height: 10),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+                            child: Text(
+                              'LIVE OPERATIONS',
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.45),
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.9,
+                              ),
+                            ),
+                          ),
+                          _buildSidebarNavTile(
+                            icon: Icons.radar_rounded,
+                            label: 'Live Fleet Radar Map',
+                            selected: false,
+                            onTap: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(builder: (_) => const AdminFleetMapScreen()),
+                              );
+                            },
+                          ),
+                          StreamBuilder<int>(
+                            stream: NotificationService().streamAdminUnreadCount(),
+                            builder: (context, notifSnap) {
+                              return _buildSidebarNavTile(
+                                icon: Icons.notifications_outlined,
+                                label: 'Notifications',
+                                selected: false,
+                                badgeCount: notifSnap.data ?? 0,
+                                onTap: () {
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute(builder: (_) => const NotificationsScreen(isAdminView: true)),
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+
+                // Admin Footer & Sign Out
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.25),
+                    border: Border(top: BorderSide(color: Colors.white.withValues(alpha: 0.08))),
+                  ),
+                  child: Row(
+                    children: [
+                      const CircleAvatar(
+                        radius: 17,
+                        backgroundColor: C.yellow,
+                        child: Icon(Icons.admin_panel_settings, color: C.black, size: 18),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text('Administrator', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+                            Text(
+                              adminEmail,
+                              style: TextStyle(color: Colors.white.withValues(alpha: 0.65), fontSize: 10.5),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.logout_rounded, color: Colors.white70, size: 19),
+                        tooltip: 'Sign Out',
+                        onPressed: () => _authService.signOut(),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // Main Content Area
+          Expanded(
+            child: Column(
+              children: [
+                // Top Desktop Header Bar
+                Container(
+                  height: 66,
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    border: Border(bottom: BorderSide(color: Color(0xFFE5E7EB))),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(activeMeta.icon, color: C.black, size: 22),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              activeMeta.title,
+                              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: C.black),
+                            ),
+                            Text(
+                              activeMeta.subtitle,
+                              style: TextStyle(fontSize: 11.5, color: Colors.grey.shade600),
+                            ),
+                          ],
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: C.black,
+                          backgroundColor: C.yellow.withValues(alpha: 0.18),
+                          side: const BorderSide(color: C.yellow),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        icon: const Icon(Icons.radar_rounded, size: 18),
+                        label: const Text('Fleet Radar Map', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5)),
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const AdminFleetMapScreen()),
+                          );
+                        },
+                      ),
+                      const SizedBox(width: 10),
+                      StreamBuilder<int>(
+                        stream: NotificationService().streamAdminUnreadCount(),
+                        builder: (context, notifSnap) {
+                          final unread = notifSnap.data ?? 0;
+                          return IconButton(
+                            icon: Badge(
+                              isLabelVisible: unread > 0,
+                              label: Text('$unread', style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                              backgroundColor: Colors.red,
+                              child: const Icon(Icons.notifications_outlined, size: 24, color: C.black),
+                            ),
+                            tooltip: 'Admin Notifications',
+                            onPressed: () {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(builder: (_) => const NotificationsScreen(isAdminView: true)),
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+
+                // Centered Desktop Workspace
+                Expanded(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 1400),
+                      child: IndexedStack(
+                        index: activeIdx,
+                        children: [
+                          _buildDashboardTab(),
+                          _buildRidersTab(),
+                          _buildPassengersTab(),
+                          _buildAccountSwitchesTab(),
+                          _buildIntercityDispatchTab(),
+                          _buildRoutesAndPricingTab(),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSidebarNavTile({
+    required IconData icon,
+    required String label,
+    required bool selected,
+    int badgeCount = 0,
+    required VoidCallback onTap,
+  }) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      decoration: BoxDecoration(
+        color: selected ? C.yellow : Colors.transparent,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: ListTile(
+        dense: true,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        leading: Icon(
+          icon,
+          size: 20,
+          color: selected ? C.black : Colors.white70,
+        ),
+        title: Text(
+          label,
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+            color: selected ? C.black : Colors.white.withValues(alpha: 0.88),
+          ),
+        ),
+        trailing: badgeCount > 0
+            ? Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.red,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  '$badgeCount',
+                  style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w800),
+                ),
+              )
+            : null,
+        onTap: onTap,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (MediaQuery.of(context).size.width >= 900) {
+      return _buildWebDesktopShell(context);
+    }
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -122,20 +545,23 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
       },
       child: Scaffold(
         appBar: AppBar(
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back),
-            tooltip: 'Back to Fleet Map',
-            onPressed: () {
-              if (Navigator.canPop(context)) {
-                Navigator.pop(context);
-              } else {
-                Navigator.pushReplacement(
-                  context,
-                  MaterialPageRoute(builder: (_) => const AdminFleetMapScreen()),
-                );
-              }
-            },
-          ),
+          automaticallyImplyLeading: false,
+          leading: (kIsWeb && !Navigator.canPop(context))
+              ? null
+              : IconButton(
+                  icon: const Icon(Icons.arrow_back),
+                  tooltip: 'Back to Fleet Map',
+                  onPressed: () {
+                    if (Navigator.canPop(context)) {
+                      Navigator.pop(context);
+                    } else {
+                      Navigator.pushReplacement(
+                        context,
+                        MaterialPageRoute(builder: (_) => const AdminFleetMapScreen()),
+                      );
+                    }
+                  },
+                ),
           title: const Text('ShanGo Admin Console', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18)),
           actions: [
             IconButton(
@@ -171,6 +597,14 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                 );
               },
             ),
+            if (kIsWeb)
+              IconButton(
+                icon: const Icon(Icons.logout, color: C.black),
+                tooltip: 'Sign Out',
+                onPressed: () async {
+                  await _authService.signOut();
+                },
+              ),
             const SizedBox(width: 8),
           ],
           bottom: PreferredSize(
@@ -299,7 +733,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                                   decoration: BoxDecoration(color: C.yellow, borderRadius: BorderRadius.circular(8)),
                                   child: Text(
-                                    '${_ownerCommissionPercent.toInt()}% Commission',
+                                    '${_formatCommission(_ownerCommissionPercent)}% Commission',
                                     style: const TextStyle(color: C.black, fontWeight: FontWeight.w900, fontSize: 11),
                                   ),
                                 ),
@@ -335,40 +769,92 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                       ),
                       const SizedBox(height: 20),
 
-                      // Commission Adjuster
+                      // Commission Adjuster (Presets + Manual % Input, Persisted to Firestore)
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: C.grey,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(color: Colors.black12),
                         ),
-                        child: Row(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Expanded(
-                              child: Text(
-                                'Owner Commission:',
-                                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
-                              ),
+                            Row(
+                              children: [
+                                const Expanded(
+                                  child: Text(
+                                    'Owner Commission:',
+                                    style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                                  ),
+                                ),
+                                SizedBox(
+                                  width: 88,
+                                  child: TextField(
+                                    controller: _commissionController,
+                                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                                    decoration: InputDecoration(
+                                      suffixText: '%',
+                                      isDense: true,
+                                      filled: true,
+                                      fillColor: Colors.white,
+                                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(8),
+                                        borderSide: const BorderSide(color: Colors.black26),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                ElevatedButton(
+                                  onPressed: () {
+                                    final parsed = double.tryParse(_commissionController.text.trim());
+                                    if (parsed == null || parsed < 0 || parsed > 100) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(
+                                          content: Text('Enter a valid commission between 0 and 100%'),
+                                          backgroundColor: Colors.red,
+                                        ),
+                                      );
+                                      return;
+                                    }
+                                    _saveCommissionPercent(parsed);
+                                  },
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: C.black,
+                                    foregroundColor: C.yellow,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                  ),
+                                  child: const Text('Save', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12)),
+                                ),
+                              ],
                             ),
-                            DropdownButtonHideUnderline(
-                              child: DropdownButton<double>(
-                                value: _ownerCommissionPercent,
-                                isDense: true,
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.black87),
-                                items: const [
-                                  DropdownMenuItem(value: 0.0, child: Text('0% (No Commission)')),
-                                  DropdownMenuItem(value: 5.0, child: Text('5%')),
-                                  DropdownMenuItem(value: 10.0, child: Text('10%')),
-                                  DropdownMenuItem(value: 12.0, child: Text('12%')),
-                                  DropdownMenuItem(value: 15.0, child: Text('15% (Default)')),
-                                  DropdownMenuItem(value: 20.0, child: Text('20%')),
-                                  DropdownMenuItem(value: 25.0, child: Text('25%')),
-                                ],
-                                onChanged: (v) {
-                                  if (v != null) setState(() => _ownerCommissionPercent = v);
-                                },
-                              ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [0.0, 5.0, 10.0, 12.0, 15.0, 20.0, 25.0].map((preset) {
+                                final isSelected = (_ownerCommissionPercent - preset).abs() < 0.01;
+                                return ChoiceChip(
+                                  label: Text(
+                                    '${preset.toInt()}%',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: isSelected ? C.black : Colors.black87,
+                                    ),
+                                  ),
+                                  selected: isSelected,
+                                  selectedColor: C.yellow,
+                                  backgroundColor: Colors.white,
+                                  visualDensity: VisualDensity.compact,
+                                  onSelected: (_) => _saveCommissionPercent(preset),
+                                );
+                              }).toList(),
                             ),
                           ],
                         ),
@@ -379,14 +865,17 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                       const SizedBox(height: 12),
 
                       // Grid Cards
-                      GridView.count(
-                        crossAxisCount: 2,
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        crossAxisSpacing: 12,
-                        mainAxisSpacing: 12,
-                        childAspectRatio: 1.4,
-                        children: [
+                      LayoutBuilder(
+                        builder: (context, constraints) {
+                          final isWide = constraints.maxWidth >= 820;
+                          return GridView.count(
+                            crossAxisCount: isWide ? 4 : 2,
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            crossAxisSpacing: 12,
+                            mainAxisSpacing: 12,
+                            childAspectRatio: isWide ? 1.85 : 1.4,
+                            children: [
                           _buildStatCard(
                             title: 'Total Riders',
                             value: '${riders.length}',
@@ -423,6 +912,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                             color: Colors.orange.shade800,
                           ),
                         ],
+                      );
+                        },
                       ),
 
                       const SizedBox(height: 24),
@@ -567,7 +1058,12 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
         final filteredRiders = allRiders.where((r) {
           final isApproved = r['isApproved'] == true;
           final isSuspended = r['isSuspended'] == true;
+          final hasPendingVehicleReq = (r['vehicleChangeRequest'] as Map<String, dynamic>?)?['status'] == 'pending';
+          final int walletBal = ((r['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
           if (_riderFilter == 'pending' && (isApproved || isSuspended)) return false;
+          if (_riderFilter == 'vehicle_change' && !hasPendingVehicleReq) return false;
+          if (_riderFilter == 'has_balance' && walletBal <= 0) return false;
+          if (_riderFilter == 'zero_balance' && walletBal > 0) return false;
           if (_riderFilter == 'approved' && (!isApproved || isSuspended)) return false;
           if (_riderFilter == 'suspended' && !isSuspended) return false;
 
@@ -596,6 +1092,18 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
           return true;
         }).toList();
 
+        final int fundedCount = allRiders
+            .where((r) => (((r['walletBalance'] as num?)?.toDouble() ?? 0.0).round()) > 0)
+            .length;
+        final int zeroBalanceCount = allRiders.length - fundedCount;
+        final int totalFleetWallet = allRiders.fold<int>(
+          0,
+          (acc, r) {
+            final b = ((r['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
+            return acc + (b > 0 ? b : 0);
+          },
+        );
+
         return Column(
           children: [
             // Filter & Search Bars Container
@@ -605,6 +1113,90 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // Fleet Wallet Summary Strip
+                  Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => setState(() => _riderFilter = _riderFilter == 'has_balance' ? 'all' : 'has_balance'),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF0FDF4),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: _riderFilter == 'has_balance' ? const Color(0xFF166534) : const Color(0xFFBBF7D0),
+                                width: _riderFilter == 'has_balance' ? 1.8 : 1,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.account_balance_wallet_rounded, size: 18, color: Color(0xFF166534)),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Has Balance: $fundedCount Drivers',
+                                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900, color: Color(0xFF166534)),
+                                      ),
+                                      Text(
+                                        'Total Fleet Wallet: PKR $totalFleetWallet',
+                                        style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Color(0xFF15803D)),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => setState(() => _riderFilter = _riderFilter == 'zero_balance' ? 'all' : 'zero_balance'),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFEF2F2),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: _riderFilter == 'zero_balance' ? Colors.red.shade700 : const Color(0xFFFECACA),
+                                width: _riderFilter == 'zero_balance' ? 1.8 : 1,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.money_off_csred_rounded, size: 18, color: Colors.red.shade700),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        'Zero Balance: $zeroBalanceCount Drivers',
+                                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w900, color: Colors.red.shade900),
+                                      ),
+                                      Text(
+                                        'PKR 0 • Blocked from rides',
+                                        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Colors.red.shade700),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+
                   // Search Bar for Drivers
                   Container(
                     height: 44,
@@ -656,11 +1248,29 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                     child: Row(
                       children: [
                         _buildFilterChip('All Drivers (${allRiders.length})', 'all', Icons.people_alt_rounded),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         _buildFilterChip('Pending Approval (${allRiders.where((r) => r['isApproved'] != true && r['isSuspended'] != true).length})', 'pending', Icons.access_time_rounded),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
+                        _buildFilterChip(
+                          'Vehicle Changes (${allRiders.where((r) => (r['vehicleChangeRequest'] as Map<String, dynamic>?)?['status'] == 'pending').length})',
+                          'vehicle_change',
+                          Icons.published_with_changes_rounded,
+                        ),
+            const SizedBox(width: 8),
+                        _buildFilterChip(
+                          'Has Balance ($fundedCount)',
+                          'has_balance',
+                          Icons.account_balance_wallet_rounded,
+                        ),
+            const SizedBox(width: 8),
+                        _buildFilterChip(
+                          'Zero Balance ($zeroBalanceCount)',
+                          'zero_balance',
+                          Icons.money_off_csred_rounded,
+                        ),
+            const SizedBox(width: 8),
                         _buildFilterChip('Approved (${allRiders.where((r) => r['isApproved'] == true && r['isSuspended'] != true).length})', 'approved', Icons.check_circle_rounded),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         _buildFilterChip('Suspended (${allRiders.where((r) => r['isSuspended'] == true).length})', 'suspended', Icons.block_rounded),
                       ],
                     ),
@@ -683,7 +1293,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                       children: [
                         _buildVehicleFilterChip('All Vehicles (${allRiders.length})', 'all', Icons.commute),
                         for (final v in VehicleCatalog.driverVehicleOptions) ...[
-                          const SizedBox(width: 8),
+              const SizedBox(width: 8),
                           _buildVehicleFilterChip(
                             '${v.shortName} (${allRiders.where((r) => _matchesVehicle(r['vehicleType'] as String?, v.key)).length})',
                             v.key,
@@ -767,10 +1377,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                         ],
                       ),
                     )
-                  : ListView.separated(
+                  : _buildResponsiveCardList(
                       padding: const EdgeInsets.all(16),
                       itemCount: filteredRiders.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 14),
+                      spacing: 14,
                       itemBuilder: (context, index) => _buildRiderCard(filteredRiders[index]),
                     ),
             ),
@@ -1171,6 +1781,185 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
               ],
             ),
           ),
+          const SizedBox(height: 8),
+          Builder(
+            builder: (context) {
+              final int walletBal = ((rider['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
+              final bool hasBal = walletBal > 0;
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: hasBal ? const Color(0xFFF0FDF4) : const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: hasBal ? const Color(0xFFBBF7D0) : const Color(0xFFFECACA),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.account_balance_wallet_rounded,
+                      size: 18,
+                      color: hasBal ? const Color(0xFF166534) : Colors.red.shade700,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Wallet Balance: PKR $walletBal',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w900,
+                              color: hasBal ? const Color(0xFF166534) : Colors.red.shade900,
+                            ),
+                          ),
+                          Text(
+                            hasBal ? 'Active • Receives ride requests' : 'Zero balance • Blocked from local rides',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: hasBal ? const Color(0xFF15803D) : Colors.red.shade700,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: C.black,
+                        foregroundColor: C.yellow,
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                      ),
+                      icon: const Icon(Icons.edit_rounded, size: 14),
+                      label: const Text('Manage Wallet', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900)),
+                      onPressed: () => _showManageDriverWalletDialog(rider),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+          if ((rider['vehicleChangeRequest'] as Map<String, dynamic>?)?['status'] == 'pending') ...[
+            const SizedBox(height: 12),
+            Builder(
+              builder: (context) {
+                final vReq = rider['vehicleChangeRequest'] as Map<String, dynamic>;
+                final reqType = VehicleCatalog.normalizeKey(vReq['requestedVehicleType']?.toString());
+                final reqModel = (vReq['requestedVehicleModel'] ?? '').toString();
+                final reqPlate = (vReq['requestedPlateNumber'] ?? '').toString();
+                final reqInfo = VehicleCatalog.byKey(reqType);
+                final summaryText = '${reqInfo.displayName} • $reqModel ($reqPlate)';
+
+                return Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFFBEB),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: Colors.amber.shade500, width: 1.5),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          SizedBox(
+                            width: 30,
+                            height: 30,
+                            child: Image.asset(
+                              reqInfo.imageAsset,
+                              fit: BoxFit.contain,
+                              errorBuilder: (_, __, ___) => Icon(reqInfo.fallbackIcon, size: 20, color: C.black),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Pending Vehicle Change Request',
+                              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 12.5, color: Colors.amber.shade900),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'New Vehicle: $summaryText',
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: C.black),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF10B981),
+                                foregroundColor: Colors.white,
+                                elevation: 0,
+                                padding: const EdgeInsets.symmetric(vertical: 9),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                              icon: const Icon(Icons.check_circle_outline, size: 16),
+                              label: const Text('Approve Change', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                              onPressed: () async {
+                                final messenger = ScaffoldMessenger.of(context);
+                                await _authService.approveVehicleChangeRequest(uid);
+                                await NotificationService().notifyDriverVehicleChangeResult(
+                                  driverUid: uid,
+                                  approved: true,
+                                  vehicleSummary: summaryText,
+                                );
+                                if (mounted) {
+                                  messenger.showSnackBar(
+                                    SnackBar(
+                                      content: Text('Approved vehicle update for $name!'),
+                                      backgroundColor: Colors.green,
+                                    ),
+                                  );
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.red.shade700,
+                              side: BorderSide(color: Colors.red.shade300),
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                            icon: const Icon(Icons.close, size: 16),
+                            label: const Text('Reject', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                            onPressed: () async {
+                              final messenger = ScaffoldMessenger.of(context);
+                              await _authService.rejectVehicleChangeRequest(uid);
+                              await NotificationService().notifyDriverVehicleChangeResult(
+                                driverUid: uid,
+                                approved: false,
+                                vehicleSummary: summaryText,
+                              );
+                              if (mounted) {
+                                messenger.showSnackBar(
+                                  SnackBar(
+                                    content: Text('Declined vehicle change request for $name.'),
+                                    backgroundColor: Colors.orange.shade800,
+                                  ),
+                                );
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ],
           const SizedBox(height: 14),
 
           // 5. ACTION BUTTONS ROW 1 (Driver Dashboard & Suspend/Approve)
@@ -1312,7 +2101,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                   onPressed: () => _toggleAdminStatus(uid, name, isDriverAdmin),
                 ),
               ),
-              const SizedBox(width: 8),
+  const SizedBox(width: 8),
 
               // 2. Reviews
               Expanded(
@@ -1335,7 +2124,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                   onPressed: () => _showDriverReviewsDialog(uid, name),
                 ),
               ),
-              const SizedBox(width: 8),
+  const SizedBox(width: 8),
 
               // 3. Phone Call Button
               Container(
@@ -1353,7 +2142,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                   onPressed: () => _makeCall(phone),
                 ),
               ),
-              const SizedBox(width: 8),
+  const SizedBox(width: 8),
 
               // 4. WhatsApp Button
               Container(
@@ -1583,13 +2372,13 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                     child: Row(
                       children: [
                         _buildPassengerFilterChip('Passengers ($passengerCount)', 'passenger', Icons.people_outline),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         _buildPassengerFilterChip('All Users (${allUsers.length})', 'all', Icons.groups_outlined),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         _buildPassengerFilterChip('Riders ($riderCount)', 'rider', Icons.two_wheeler),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         _buildPassengerFilterChip('Admins ($adminCount)', 'admin', Icons.shield_outlined),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         _buildPassengerFilterChip('Suspended ($suspendedCount)', 'suspended', Icons.block_rounded),
                       ],
                     ),
@@ -1667,10 +2456,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                         ],
                       ),
                     )
-                  : ListView.separated(
+                  : _buildResponsiveCardList(
                       padding: const EdgeInsets.all(16),
                       itemCount: filteredUsers.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 12),
+                      spacing: 12,
                       itemBuilder: (context, index) {
                         final p = filteredUsers[index];
                         final uid = p['uid'] ?? '';
@@ -1950,10 +2739,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
           );
         }
 
-        return ListView.separated(
+        return _buildResponsiveCardList(
           padding: const EdgeInsets.all(16),
           itemCount: requests.length,
-          separatorBuilder: (_, __) => const SizedBox(height: 14),
+          spacing: 14,
           itemBuilder: (context, index) => _buildSwitchRequestCard(requests[index]),
         );
       },
@@ -2255,11 +3044,11 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                 child: Row(
                   children: [
                     _buildIntercityFilterChip('All (${allBookings.length})', 'all'),
-                    const SizedBox(width: 8),
+        const SizedBox(width: 8),
                     _buildIntercityFilterChip('Needs Driver ($unassignedCount)', 'unassigned'),
-                    const SizedBox(width: 8),
+        const SizedBox(width: 8),
                     _buildIntercityFilterChip('Confirmed ($confirmedCount)', 'confirmed'),
-                    const SizedBox(width: 8),
+        const SizedBox(width: 8),
                     _buildIntercityFilterChip('Completed ($completedCount)', 'completed'),
                   ],
                 ),
@@ -2270,10 +3059,10 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
             Expanded(
               child: filteredBookings.isEmpty
                   ? Center(child: Text('No trips under $_intercityFilter category.'))
-                  : ListView.separated(
+                  : _buildResponsiveCardList(
                       padding: const EdgeInsets.all(16),
                       itemCount: filteredBookings.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 16),
+                      spacing: 16,
                       itemBuilder: (context, index) => _buildIntercityBookingCard(filteredBookings[index]),
                     ),
             ),
@@ -2302,6 +3091,8 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     final customerPhone = booking['customerPhone'] ?? '';
     final isRoundTrip = booking['isRoundTrip'] == true || booking['tripType'] == 'two_way';
     final vehicle = booking['vehicleType'] ?? 'Car';
+    final vInfo = VehicleCatalog.byKey(vehicle.toString());
+    final seatSelection = (booking['seatSelection'] ?? '').toString().trim();
     final fare = (booking['fare'] as num?)?.toInt() ?? 0;
     final bool fareConfirmed = booking['fareConfirmed'] == true && fare > 0;
     final standardFare = (booking['standardFare'] as num?)?.toInt() ?? 0;
@@ -2392,7 +3183,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
-                              const SizedBox(width: 8),
+                  const SizedBox(width: 8),
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                                 decoration: BoxDecoration(
@@ -2406,14 +3197,45 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                               ),
                             ],
                           ),
-                          const SizedBox(height: 5),
+                          const SizedBox(height: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFFFBEB),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: C.yellow, width: 1.3),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 28,
+                                  height: 28,
+                                  child: Image.asset(
+                                    vInfo.imageAsset,
+                                    fit: BoxFit.contain,
+                                    errorBuilder: (_, __, ___) => Icon(vInfo.fallbackIcon, size: 18, color: C.black),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    '${vInfo.displayName}${seatSelection.isNotEmpty ? " • $seatSelection" : ""}',
+                                    style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12.5, color: C.black),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 6),
                           Row(
                             children: [
                               const Icon(Icons.event, size: 14, color: Colors.black54),
                               const SizedBox(width: 4),
                               Expanded(
                                 child: Text(
-                                  '$scheduledDate at $scheduledTime • $vehicle',
+                                  '$scheduledDate at $scheduledTime',
                                   style: TextStyle(color: Colors.grey.shade700, fontSize: 12.5, fontWeight: FontWeight.w600),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
@@ -2474,7 +3296,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
               child: Row(
                 children: [
                   const Icon(Icons.warning_amber_rounded, color: Colors.red, size: 18),
-                  const SizedBox(width: 8),
+      const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       'Previous driver ($lastDeclinedBy) declined: ${lastDeclineReason ?? "Unavailable"}. Please reassign.',
@@ -2498,7 +3320,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
               child: Row(
                 children: [
                   const Icon(Icons.payments_outlined, color: Color(0xFFD97706), size: 20),
-                  const SizedBox(width: 8),
+      const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       standardFare > 0
@@ -2507,7 +3329,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                       style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12, color: Color(0xFF92400E)),
                     ),
                   ),
-                  const SizedBox(width: 8),
+      const SizedBox(width: 8),
                   ElevatedButton(
                     style: ElevatedButton.styleFrom(
                       backgroundColor: C.black,
@@ -2763,7 +3585,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                   ),
                 ),
                 if (status != 'completed' && status != 'cancelled') ...[
-                  const SizedBox(width: 8),
+      const SizedBox(width: 8),
                   IconButton(
                     style: IconButton.styleFrom(
                       backgroundColor: const Color(0xFFDCFCE7),
@@ -3324,7 +4146,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                             Colors.blue.shade700,
                           ),
                         ),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         Expanded(
                           child: _buildMetricMini(
                             'Required Min Version',
@@ -3333,7 +4155,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                             isLocked ? Colors.red.shade700 : Colors.green.shade700,
                           ),
                         ),
-                        const SizedBox(width: 8),
+            const SizedBox(width: 8),
                         Expanded(
                           child: _buildMetricMini(
                             'Build Code',
@@ -3358,7 +4180,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                             size: 16,
                             color: Colors.black54,
                           ),
-                          const SizedBox(width: 8),
+              const SizedBox(width: 8),
                           Expanded(
                             child: Text(
                               info.updateUrl,
@@ -3454,7 +4276,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                               child: Row(
                                 children: [
                                   const Icon(Icons.directions, color: C.black, size: 20),
-                                  const SizedBox(width: 8),
+                      const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
                                       '$from ➔ $to',
@@ -3598,75 +4420,163 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     final durationController = TextEditingController(text: existing?['durationText'] ?? '3.5 Hours');
 
     final Map<String, dynamic> existingFares = (existing?['baseFares'] as Map<String, dynamic>?) ?? {};
-    final sedanController = TextEditingController(text: '${existingFares["AC Sedan Car"] ?? 6500}');
-    final economyController = TextEditingController(text: '${existingFares["Economy Car"] ?? 5000}');
-    final bikeController = TextEditingController(text: '${existingFares["Bike / Express"] ?? 2800}');
-    final hiaceController = TextEditingController(text: '${existingFares["HiAce / 7-Seater"] ?? 9500}');
+    final Map<String, dynamic> existingSeatFares = (existing?['seatFares'] as Map<String, dynamic>?) ?? {};
+    final Map<String, dynamic> existingTotalSeats = (existing?['totalSeats'] as Map<String, dynamic>?) ?? {};
+
+    final defaultConfig = <String, ({int seats, int seatPrice, int fullPrice})>{
+      'Car': (
+        seats: (existingTotalSeats['Car'] as num?)?.toInt() ?? 4,
+        seatPrice: (existingSeatFares['Car'] as num?)?.toInt() ?? 1800,
+        fullPrice: (existingFares['Car'] as num?)?.toInt() ?? (existingFares['AC Sedan Car'] as num?)?.toInt() ?? 6000,
+      ),
+      'Wagon': (
+        seats: (existingTotalSeats['Wagon'] as num?)?.toInt() ?? 7,
+        seatPrice: (existingSeatFares['Wagon'] as num?)?.toInt() ?? 1600,
+        fullPrice: (existingFares['Wagon'] as num?)?.toInt() ?? (existingFares['HiAce / 7-Seater'] as num?)?.toInt() ?? 9500,
+      ),
+      'Bus': (
+        seats: (existingTotalSeats['Bus'] as num?)?.toInt() ?? 30,
+        seatPrice: (existingSeatFares['Bus'] as num?)?.toInt() ?? 700,
+        fullPrice: (existingFares['Bus'] as num?)?.toInt() ?? 15000,
+      ),
+      'Truck': (
+        seats: (existingTotalSeats['Truck'] as num?)?.toInt() ?? 1,
+        seatPrice: (existingSeatFares['Truck'] as num?)?.toInt() ?? (existingFares['Truck'] as num?)?.toInt() ?? 14000,
+        fullPrice: (existingFares['Truck'] as num?)?.toInt() ?? 14000,
+      ),
+      'Ambulance': (
+        seats: (existingTotalSeats['Ambulance'] as num?)?.toInt() ?? 1,
+        seatPrice: (existingSeatFares['Ambulance'] as num?)?.toInt() ?? (existingFares['Ambulance'] as num?)?.toInt() ?? 12000,
+        fullPrice: (existingFares['Ambulance'] as num?)?.toInt() ?? 12000,
+      ),
+    };
+
+    final Map<String, TextEditingController> seatsCtrls = {};
+    final Map<String, TextEditingController> seatPriceCtrls = {};
+    final Map<String, TextEditingController> fullPriceCtrls = {};
+    for (final entry in defaultConfig.entries) {
+      seatsCtrls[entry.key] = TextEditingController(text: '${entry.value.seats}');
+      seatPriceCtrls[entry.key] = TextEditingController(text: '${entry.value.seatPrice}');
+      fullPriceCtrls[entry.key] = TextEditingController(text: '${entry.value.fullPrice}');
+    }
 
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(isEditing ? 'Edit Intercity Route' : 'Add New Intercity Route', style: const TextStyle(fontWeight: FontWeight.bold)),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: fromController,
-                decoration: const InputDecoration(labelText: 'Origin / From City (e.g. Bannu)', border: OutlineInputBorder()),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: toController,
-                decoration: const InputDecoration(labelText: 'Destination / To City (e.g. Islamabad)', border: OutlineInputBorder()),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: distanceController,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(labelText: 'Distance (KM)', border: OutlineInputBorder()),
+        content: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: fromController,
+                  decoration: const InputDecoration(labelText: 'Origin / From City (e.g. Bannu)', border: OutlineInputBorder()),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: toController,
+                  decoration: const InputDecoration(labelText: 'Destination / To City (e.g. Islamabad)', border: OutlineInputBorder()),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: distanceController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(labelText: 'Distance (KM)', border: OutlineInputBorder()),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: TextField(
-                      controller: durationController,
-                      decoration: const InputDecoration(labelText: 'Duration (e.g. 4.0 Hours)', border: OutlineInputBorder()),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: durationController,
+                        decoration: const InputDecoration(labelText: 'Duration (e.g. 4.0 Hours)', border: OutlineInputBorder()),
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              const Text('Fixed Fares (PKR):', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-              const SizedBox(height: 8),
-              TextField(
-                controller: sedanController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'AC Sedan Car Fare (PKR)', border: OutlineInputBorder(), prefixIcon: Icon(Icons.directions_car)),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: economyController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Economy Car Fare (PKR)', border: OutlineInputBorder(), prefixIcon: Icon(Icons.directions_car_outlined)),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: bikeController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Bike / Express Fare (PKR)', border: OutlineInputBorder(), prefixIcon: Icon(Icons.two_wheeler)),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: hiaceController,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'HiAce / 7-Seater Fare (PKR)', border: OutlineInputBorder(), prefixIcon: Icon(Icons.airport_shuttle)),
-              ),
-            ],
+                  ],
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'Vehicle Seats, 1-Seat Price & Full Vehicle Price (PKR):',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+                const SizedBox(height: 8),
+                ...VehicleCatalog.intercityVehicles.map((v) {
+                  final k = v.key;
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: C.grey,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.black12),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(v.fallbackIcon, size: 18, color: C.black),
+                            const SizedBox(width: 6),
+                            Text(v.displayName, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: seatsCtrls[k],
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: 'Total Seats',
+                                  isDense: true,
+                                  filled: true,
+                                  fillColor: Colors.white,
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: TextField(
+                                controller: seatPriceCtrls[k],
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: '1 Seat (PKR)',
+                                  isDense: true,
+                                  filled: true,
+                                  fillColor: Colors.white,
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: TextField(
+                                controller: fullPriceCtrls[k],
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: 'Full Veh (PKR)',
+                                  isDense: true,
+                                  filled: true,
+                                  fillColor: Colors.white,
+                                  border: OutlineInputBorder(),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              ],
+            ),
           ),
         ),
         actions: [
@@ -3678,17 +4588,31 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
               final to = toController.text.trim();
               if (from.isEmpty || to.isEmpty) return;
 
+              final Map<String, int> baseFares = {};
+              final Map<String, int> seatFares = {};
+              final Map<String, int> totalSeats = {};
+
+              for (final k in defaultConfig.keys) {
+                final def = defaultConfig[k]!;
+                final seatsVal = (int.tryParse(seatsCtrls[k]!.text.trim()) ?? def.seats).clamp(1, 100);
+                final fullVal = (int.tryParse(fullPriceCtrls[k]!.text.trim()) ?? def.fullPrice).clamp(100, 1000000);
+                final seatVal = (int.tryParse(seatPriceCtrls[k]!.text.trim()) ?? def.seatPrice).clamp(50, 1000000);
+                totalSeats[k] = seatsVal;
+                baseFares[k] = fullVal;
+                seatFares[k] = seatVal;
+              }
+              // Keep legacy keys synced for backward compatibility
+              baseFares['AC Sedan Car'] = baseFares['Car'] ?? 6000;
+              baseFares['HiAce / 7-Seater'] = baseFares['Wagon'] ?? 9500;
+
               final routeData = {
                 'from': from,
                 'to': to,
                 'distanceKm': double.tryParse(distanceController.text.trim()) ?? 100,
                 'durationText': durationController.text.trim(),
-                'baseFares': {
-                  'AC Sedan Car': int.tryParse(sedanController.text.trim()) ?? 6500,
-                  'Economy Car': int.tryParse(economyController.text.trim()) ?? 5000,
-                  'Bike / Express': int.tryParse(bikeController.text.trim()) ?? 2800,
-                  'HiAce / 7-Seater': int.tryParse(hiaceController.text.trim()) ?? 9500,
-                },
+                'baseFares': baseFares,
+                'seatFares': seatFares,
+                'totalSeats': totalSeats,
               };
 
               Navigator.pop(ctx);
@@ -3992,7 +4916,7 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
                           ),
                         ),
                       ),
-                      const SizedBox(width: 8),
+          const SizedBox(width: 8),
                       Expanded(
                         child: TextField(
                           controller: perKmControllers[v.key],
@@ -4257,10 +5181,174 @@ class _AdminPanelScreenState extends State<AdminPanelScreen> with SingleTickerPr
     );
   }
 
+  void _showManageDriverWalletDialog(Map<String, dynamic> rider) {
+    final String uid = (rider['uid'] ?? '').toString();
+    final String name = (rider['name'] ?? 'Driver').toString();
+    final int currentBalance = ((rider['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
+    final amountCtrl = TextEditingController(text: '1000');
+    final noteCtrl = TextEditingController();
+    String mode = 'credit'; // 'credit' | 'set_balance' | 'debit'
+    bool saving = false;
+
+    showDialog(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Manage Driver Wallet', style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 17)),
+              const SizedBox(height: 3),
+              Text(
+                '$name • Current: PKR $currentBalance',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: currentBalance > 0 ? const Color(0xFF166534) : Colors.red.shade700,
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('+ Add Amount', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                      selected: mode == 'credit',
+                      selectedColor: const Color(0xFFDCFCE7),
+                      onSelected: (_) => setDialogState(() => mode = 'credit'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('Set Exact', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                      selected: mode == 'set_balance',
+                      selectedColor: C.yellow,
+                      onSelected: (_) => setDialogState(() => mode = 'set_balance'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('- Deduct', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                      selected: mode == 'debit',
+                      selectedColor: const Color(0xFFFEE2E2),
+                      onSelected: (_) => setDialogState(() => mode = 'debit'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 6,
+                  children: [0, 500, 1000, 2000, 5000].map((v) {
+                    if (v == 0 && mode != 'set_balance') return const SizedBox.shrink();
+                    return ActionChip(
+                      label: Text('PKR $v', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800)),
+                      backgroundColor: C.grey,
+                      onPressed: () => setDialogState(() => amountCtrl.text = '$v'),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: amountCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: InputDecoration(
+                    labelText: mode == 'credit'
+                        ? 'Amount to Add (PKR)'
+                        : (mode == 'debit' ? 'Amount to Deduct (PKR)' : 'New Wallet Balance (PKR)'),
+                    prefixIcon: const Icon(Icons.payments_rounded),
+                    filled: true,
+                    fillColor: C.grey,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: noteCtrl,
+                  decoration: InputDecoration(
+                    labelText: 'Admin Note (Optional)',
+                    hintText: 'e.g. Manual cash received by Admin',
+                    prefixIcon: const Icon(Icons.notes_rounded),
+                    filled: true,
+                    fillColor: C.grey,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(dialogCtx),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: C.black,
+                foregroundColor: C.yellow,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              onPressed: saving
+                  ? null
+                  : () async {
+                      final val = int.tryParse(amountCtrl.text.trim());
+                      if (val == null || val < 0 || (mode != 'set_balance' && val <= 0)) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Please enter a valid PKR amount.')),
+                        );
+                        return;
+                      }
+                      setDialogState(() => saving = true);
+                      final messenger = ScaffoldMessenger.of(context);
+                      try {
+                        final note = noteCtrl.text.trim().isNotEmpty
+                            ? noteCtrl.text.trim()
+                            : (mode == 'credit'
+                                ? 'Manual recharge by Admin (+PKR $val)'
+                                : (mode == 'debit'
+                                    ? 'Manual deduction by Admin (-PKR $val)'
+                                    : 'Wallet balance set by Admin (PKR $val)'));
+                        final newBal = await _rideService.adjustDriverWallet(
+                          driverUid: uid,
+                          amount: val,
+                          mode: mode,
+                          source: 'manual_admin',
+                          note: note,
+                        );
+                        await NotificationService().notifyDriverWalletUpdated(
+                          driverUid: uid,
+                          newBalance: newBal,
+                          actionSummary: note,
+                        );
+                        if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                        messenger.showSnackBar(
+                          SnackBar(
+                            content: Text('$name wallet updated to PKR $newBal!'),
+                            backgroundColor: Colors.green,
+                          ),
+                        );
+                      } finally {
+                        if (dialogCtx.mounted) setDialogState(() => saving = false);
+                      }
+                    },
+              child: saving
+                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: C.yellow))
+                  : const Text('Save Wallet', style: TextStyle(fontWeight: FontWeight.w900)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _showAssignDriverDialog(String bookingId, Map<String, dynamic> booking) {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 660),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
       builder: (ctx) => AssignDriverModal(
         bookingId: bookingId,
@@ -4302,6 +5390,8 @@ class _DriverAssignStatus {
   final bool isAvailableForScheduled;
   final bool canSelect;
   final bool isOutOfCity;
+  final int walletBalance;
+  final bool hasWalletBalance;
   final LatLng? location;
   final String cityLabel;
   final String lastAddress;
@@ -4317,6 +5407,8 @@ class _DriverAssignStatus {
     required this.isAvailableForScheduled,
     required this.canSelect,
     required this.isOutOfCity,
+    required this.walletBalance,
+    required this.hasWalletBalance,
     required this.location,
     required this.cityLabel,
     required this.lastAddress,
@@ -4422,6 +5514,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
       distKm = LocationService.getDistanceBetween(driverLoc, originCoords) / 1000.0;
     }
     final bool isOutOfCity = distKm != null && distKm > 35.0;
+    final int walletBal = ((d['walletBalance'] as num?)?.toDouble() ?? 0.0).round();
 
     return _DriverAssignStatus(
       isOnline: isOnline,
@@ -4431,6 +5524,8 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
       isAvailableForScheduled: isAvailableForScheduled,
       canSelect: canSelect,
       isOutOfCity: isOutOfCity,
+      walletBalance: walletBal,
+      hasWalletBalance: walletBal > 0,
       location: driverLoc,
       cityLabel: cityLabel,
       lastAddress: lastAddress,
@@ -4601,6 +5696,22 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                             color: (status?.isOnline == true) ? const Color(0xFF166534) : Colors.grey.shade700,
                             fontSize: 8.5,
                             fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: (status?.hasWalletBalance == true) ? const Color(0xFFDCFCE7) : const Color(0xFFFEE2E2),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          (status?.hasWalletBalance == true) ? 'PKR ${status!.walletBalance}' : 'PKR 0 • NO BALANCE',
+                          style: TextStyle(
+                            color: (status?.hasWalletBalance == true) ? const Color(0xFF166534) : Colors.red.shade800,
+                            fontSize: 8.5,
+                            fontWeight: FontWeight.w900,
                           ),
                         ),
                       ),
@@ -4832,6 +5943,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 660),
       backgroundColor: Colors.transparent,
       builder: (modalCtx) {
         return StatefulBuilder(
@@ -5111,11 +6223,13 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                     return StreamBuilder<List<RideModel>>(
                       stream: _allRidesStream,
                       builder: (context, ridesSnapshot) {
+                        final now = DateTime.now();
                         final Map<String, RideModel> activeLocalRides = {};
                         for (final r in (ridesSnapshot.data ?? [])) {
                           if (r.riderId != null &&
                               r.riderId!.isNotEmpty &&
-                              (r.status == 'accepted' || r.status == 'in_progress')) {
+                              (r.status == 'accepted' || r.status == 'in_progress') &&
+                              now.difference(r.createdAt).inHours <= 6) {
                             activeLocalRides[r.riderId!] = r;
                           }
                         }
@@ -5287,7 +6401,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
             const SizedBox(width: 6),
             const Text('Filter By Vehicle Type:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
             if (widget.booking['vehicleType'] != null) ...[
-              const SizedBox(width: 8),
+  const SizedBox(width: 8),
               Flexible(
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
@@ -5503,7 +6617,7 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                           ],
                         ),
                 ),
-                const SizedBox(width: 8),
+    const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                   decoration: BoxDecoration(
@@ -5574,6 +6688,28 @@ class _AssignDriverModalState extends State<AssignDriverModal> {
                   child: Text(
                     'Out of City Alert: Driver is in ${selectedStatus.cityLabel} (~${selectedStatus.distKmFromOrigin!.toStringAsFixed(0)} km from $originCity). Confirm with driver before assigning.',
                     style: TextStyle(color: Colors.amber.shade900, fontSize: 11, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (selectedStatus != null && !selectedStatus.hasWalletBalance)
+          Container(
+            margin: const EdgeInsets.only(top: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFEF2F2),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.red.shade300),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.account_balance_wallet_rounded, size: 16, color: Colors.red.shade800),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'No Balance Warning: This driver has PKR 0 in their account. Please recharge their wallet or confirm before assigning this City-to-City ride.',
+                    style: TextStyle(color: Colors.red.shade900, fontSize: 11, fontWeight: FontWeight.w800),
                   ),
                 ),
               ],

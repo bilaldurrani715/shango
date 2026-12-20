@@ -251,6 +251,93 @@ class AuthService {
     });
   }
 
+  /// Driver submits a request to change vehicle details (requires admin approval)
+  Future<void> submitVehicleChangeRequest({
+    required String uid,
+    required String requestedVehicleType,
+    required String requestedVehicleModel,
+    required String requestedPlateNumber,
+  }) async {
+    final doc = await _firestore.collection('users').doc(uid).get();
+    final data = doc.data() ?? {};
+
+    await _firestore.collection('users').doc(uid).set({
+      'vehicleChangeRequest': {
+        'status': 'pending',
+        'currentVehicleType': data['vehicleType'] ?? 'Bike',
+        'currentVehicleModel': data['vehicleModel'] ?? '',
+        'currentPlateNumber': data['plateNumber'] ?? '',
+        'requestedVehicleType': requestedVehicleType,
+        'requestedVehicleModel': requestedVehicleModel,
+        'requestedPlateNumber': requestedPlateNumber,
+        'requestedAt': FieldValue.serverTimestamp(),
+      },
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  /// Driver cancels their pending vehicle change request
+  Future<void> cancelVehicleChangeRequest(String uid) async {
+    await _firestore.collection('users').doc(uid).set({
+      'vehicleChangeRequest': FieldValue.delete(),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  /// Admin approves a driver's pending vehicle change request and applies the new details
+  Future<void> approveVehicleChangeRequest(String uid) async {
+    final doc = await _firestore.collection('users').doc(uid).get();
+    if (!doc.exists) return;
+    final data = doc.data() ?? {};
+    final req = data['vehicleChangeRequest'] as Map<String, dynamic>?;
+    if (req == null) return;
+
+    final newType = (req['requestedVehicleType'] as String?) ?? (data['vehicleType'] as String?) ?? 'Bike';
+    final newModel = (req['requestedVehicleModel'] as String?) ?? (data['vehicleModel'] as String?) ?? '';
+    final newPlate = (req['requestedPlateNumber'] as String?) ?? (data['plateNumber'] as String?) ?? '';
+
+    await _firestore.collection('users').doc(uid).set({
+      'vehicleType': newType,
+      'vehicleModel': newModel,
+      'plateNumber': newPlate,
+      'vehicleChangeRequest': {
+        ...req,
+        'status': 'approved',
+        'approvedAt': FieldValue.serverTimestamp(),
+      },
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+
+    // Also update live online_riders record if the driver currently has one
+    final onlineRef = _firestore.collection('online_riders').doc(uid);
+    final onlineSnap = await onlineRef.get();
+    if (onlineSnap.exists) {
+      await onlineRef.set({
+        'vehicleType': newType,
+        'vehicleModel': newModel,
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true)).catchError((_) {});
+    }
+  }
+
+  /// Admin rejects a driver's pending vehicle change request (keeps current vehicle unchanged)
+  Future<void> rejectVehicleChangeRequest(String uid, {String? reason}) async {
+    final doc = await _firestore.collection('users').doc(uid).get();
+    if (!doc.exists) return;
+    final data = doc.data() ?? {};
+    final req = data['vehicleChangeRequest'] as Map<String, dynamic>? ?? {};
+
+    await _firestore.collection('users').doc(uid).set({
+      'vehicleChangeRequest': {
+        ...req,
+        'status': 'rejected',
+        'rejectedAt': FieldValue.serverTimestamp(),
+        'rejectionReason': (reason != null && reason.trim().isNotEmpty) ? reason.trim() : 'Declined by Admin',
+      },
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
   /// Set or remove Admin privilege for a user
   Future<void> setUserAdminStatus(String uid, {required bool isAdmin}) async {
     await _firestore.collection('users').doc(uid).set({

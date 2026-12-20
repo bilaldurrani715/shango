@@ -1,6 +1,7 @@
 import 'dart:async';
-import 'dart:io';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'connectivity_probe_stub.dart' if (dart.library.io) 'connectivity_probe_io.dart';
 
 class ConnectivityService {
   static final ConnectivityService _instance = ConnectivityService._internal();
@@ -12,6 +13,10 @@ class ConnectivityService {
   bool _isChecking = false;
 
   void initialize() {
+    if (kIsWeb) {
+      isOnline.value = true;
+      return;
+    }
     if (_pollingTimer != null) return;
     checkNow();
     _pollingTimer = Timer.periodic(const Duration(seconds: 8), (_) {
@@ -20,11 +25,14 @@ class ConnectivityService {
   }
 
   Future<bool> checkNow() async {
+    if (kIsWeb) {
+      isOnline.value = true;
+      return true;
+    }
     if (_isChecking) return isOnline.value;
     _isChecking = true;
     try {
-      final res = await InternetAddress.lookup('google.com').timeout(const Duration(seconds: 3));
-      final connected = res.isNotEmpty && res[0].rawAddress.isNotEmpty;
+      final connected = await probeInternetConnection();
       if (isOnline.value != connected) {
         isOnline.value = connected;
       }

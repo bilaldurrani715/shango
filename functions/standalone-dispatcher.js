@@ -58,14 +58,19 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 }
 
 const db = admin.firestore();
-const MAX_RADIUS_KM = 7.0;
+const MAX_RADIUS_KM = 5.0;
+const EXPANDING_WAVES = [
+  { delayMs: 0, maxKm: 1.5 },
+  { delayMs: 15000, maxKm: 3.0 },
+  { delayMs: 30000, maxKm: 5.0 },
+];
 const RIDE_TTL_SECONDS = 90;
 const NOTIF_FRESHNESS_MS = 10 * 60 * 1000;
 
 const VEHICLE_DISPLAY_NAMES = {
   Bike: 'Motorcycle',
   Auto: 'Rickshaw',
-  'Para Rickshaw': 'Para Rickshaw (Chingchi)',
+  'Para Rickshaw': 'Sazgar',
   Ambulance: 'Ambulance',
   Car: 'Car (City to City)',
   Truck: 'Truck',
@@ -76,8 +81,8 @@ const VEHICLE_DISPLAY_NAMES = {
 function normalizeVehicleType(raw) {
   const v = String(raw || '').trim().toLowerCase();
   if (!v) return 'Bike';
-  // Check Para Rickshaw / Chingchi BEFORE general Rickshaw
-  if (v.includes('para') || v.includes('chingchi') || v.includes('chanchi') || v.includes('qingqi')) {
+  // Check Sazgar / Para Rickshaw / Chingchi BEFORE general Rickshaw
+  if (v.includes('sazgar') || v.includes('para') || v.includes('chingchi') || v.includes('chanchi') || v.includes('qingqi')) {
     return 'Para Rickshaw';
   }
   if (v.includes('ambulance') || v.includes('medical') || v.includes('emergency')) {
@@ -238,102 +243,111 @@ async function dispatchRideRequest(rideId, rideData) {
 
   const reqVehicleKey = normalizeVehicleType(rideData.requestedVehicleType);
   const reqVehicleLabel = displayNameForVehicle(reqVehicleKey);
-  console.log(`\n[NEW RIDE] Dispatching ${reqVehicleLabel} (${reqVehicleKey}) Ride ${rideId} at (${pickupLat}, ${pickupLng})`);
+  console.log(`\n[NEW RIDE] Dispatching ${reqVehicleLabel} (${reqVehicleKey}) Ride ${rideId} at (${pickupLat}, ${pickupLng}) (expanding up to ${MAX_RADIUS_KM} km)`);
 
-  try {
-    const onlineSnap = await db.collection('online_riders')
-      .where('isOnline', '==', true)
-      .get();
+  const notifiedUids = new Set();
 
-    if (onlineSnap.empty) {
-      console.log(`No online riders found for Ride ${rideId}.`);
-      return;
-    }
-
-    const eligibleTokens = [];
-    const eligibleRiderUids = [];
-    const tokenToUidMap = {};
-
-    for (const doc of onlineSnap.docs) {
-      const data = doc.data();
-      const uid = doc.id;
-
-      if (data.isOnTrip === true) continue;
-
-      if (data.vehicleType && !vehiclesMatch(data.vehicleType, reqVehicleKey)) {
-        continue;
+  const sendWave = async (maxKm) => {
+    try {
+      const rideCheck = await db.collection('rides').doc(rideId).get();
+      if (!rideCheck.exists || rideCheck.data()?.status !== 'requested') {
+        return false;
       }
 
-      const rLat = parseFloat(data.lat);
-      const rLng = parseFloat(data.lng);
-      if (isNaN(rLat) || isNaN(rLng)) continue;
+      const onlineSnap = await db.collection('online_riders')
+        .where('isOnline', '==', true)
+        .get();
 
-      const dist = calculateDistanceKm(pickupLat, pickupLng, rLat, rLng);
-      if (dist > MAX_RADIUS_KM) continue;
+      if (onlineSnap.empty) return true;
 
-      const userDoc = await db.collection('users').doc(uid).get();
-      if (!userDoc.exists) continue;
-      const uData = userDoc.data();
-      if (uData.role !== 'rider' || uData.isSuspended === true || uData.isApproved === false) continue;
+      const eligibleTokens = [];
+      const tokenToUidMap = {};
 
-      const driverVehicle = data.vehicleType || uData.vehicleType || 'Bike';
-      if (!vehiclesMatch(driverVehicle, reqVehicleKey)) {
-        continue;
+      for (const doc of onlineSnap.docs) {
+        const data = doc.data();
+        const uid = doc.id;
+        if (notifiedUids.has(uid)) continue;
+        if (data.isOnTrip === true) continue;
+        if (data.vehicleType && !vehiclesMatch(data.vehicleType, reqVehicleKey)) continue;
+
+        const rLat = parseFloat(data.lat);
+        const rLng = parseFloat(data.lng);
+        if (isNaN(rLat) || isNaN(rLng)) continue;
+
+        const dist = calculateDistanceKm(pickupLat, pickupLng, rLat, rLng);
+        if (dist > maxKm) continue;
+
+        const userDoc = await db.collection('users').doc(uid).get();
+        if (!userDoc.exists) continue;
+        const uData = userDoc.data();
+        if (uData.role !== 'rider' || uData.isSuspended === true || uData.isApproved === false) continue;
+        if ((Number(uData.walletBalance) || 0) <= 0) continue;
+
+        const driverVehicle = data.vehicleType || uData.vehicleType || 'Bike';
+        if (!vehiclesMatch(driverVehicle, reqVehicleKey)) continue;
+
+        const token = data.fcmToken || uData.fcmToken;
+        if (token && !eligibleTokens.includes(token)) {
+          notifiedUids.add(uid);
+          eligibleTokens.push(token);
+          tokenToUidMap[token] = uid;
+        }
       }
 
-      const token = data.fcmToken || uData.fcmToken;
-      if (token && !eligibleTokens.includes(token)) {
-        eligibleTokens.push(token);
-        eligibleRiderUids.push(uid);
-        tokenToUidMap[token] = uid;
-      }
-    }
+      console.log(`[WAVE <= ${maxKm} km] Found ${eligibleTokens.length} new eligible ${reqVehicleKey} riders for Ride ${rideId}.`);
+      if (eligibleTokens.length === 0) return true;
 
-    console.log(`Found ${eligibleTokens.length} eligible ${reqVehicleKey} online riders for Ride ${rideId}.`);
-    if (eligibleTokens.length === 0) return;
+      const estimatedFare = String(Math.round(rideData.estimatedFare || 300));
+      const pickupAddress = String(rideData.pickupAddress || 'Nearby Pickup');
+      const dropAddress = String(rideData.dropAddress || 'Destination');
 
-    const estimatedFare = String(Math.round(rideData.estimatedFare || 300));
-    const pickupAddress = String(rideData.pickupAddress || 'Nearby Pickup');
-    const dropAddress = String(rideData.dropAddress || 'Destination');
+      const payloadData = {
+        type: 'NEW_RIDE_REQUEST',
+        ride_request_id: String(rideId),
+        vehicle_type: reqVehicleKey,
+        vehicle_label: reqVehicleLabel,
+        pickup_address: pickupAddress,
+        drop_address: dropAddress,
+        pickup_latitude: String(pickupLat),
+        pickup_longitude: String(pickupLng),
+        drop_latitude: String(rideData.dropLat || ''),
+        drop_longitude: String(rideData.dropLng || ''),
+        estimated_fare: estimatedFare,
+        distance_km: String((rideData.distanceKm || 2.0).toFixed(1)),
+        customer_name: String(rideData.customerName || 'Passenger'),
+        customer_phone: String(rideData.customerPhone || ''),
+        expires_at: String(Date.now() + (RIDE_TTL_SECONDS * 1000)),
+      };
 
-    const payloadData = {
-      type: 'NEW_RIDE_REQUEST',
-      ride_request_id: String(rideId),
-      vehicle_type: reqVehicleKey,
-      vehicle_label: reqVehicleLabel,
-      pickup_address: pickupAddress,
-      drop_address: dropAddress,
-      pickup_latitude: String(pickupLat),
-      pickup_longitude: String(pickupLng),
-      drop_latitude: String(rideData.dropLat || ''),
-      drop_longitude: String(rideData.dropLng || ''),
-      estimated_fare: estimatedFare,
-      distance_km: String((rideData.distanceKm || 2.0).toFixed(1)),
-      customer_name: String(rideData.customerName || 'Passenger'),
-      customer_phone: String(rideData.customerPhone || ''),
-      expires_at: String(Date.now() + (RIDE_TTL_SECONDS * 1000)),
-    };
-
-    // Data-only high-priority payload:
-    // On Android, omitting `notification` ensures Google Play Services wakes up the app's
-    // background Dart handler (`firebaseMessagingBackgroundHandler`) even when closed/locked,
-    // triggering full-screen intent (lock-screen popup), custom sound `ride_request`, and vibration.
-    const message = {
-      tokens: eligibleTokens,
-      android: {
-        priority: 'high',
-        ttl: RIDE_TTL_SECONDS * 1000,
+      const message = {
+        tokens: eligibleTokens,
+        android: {
+          priority: 'high',
+          ttl: RIDE_TTL_SECONDS * 1000,
+          data: payloadData,
+        },
         data: payloadData,
-      },
-      data: payloadData,
-    };
+      };
 
-    const resp = await admin.messaging().sendEachForMulticast(message);
-    console.log(`Dispatched ${reqVehicleKey} request to ${resp.successCount} riders (${resp.failureCount} failed).`);
+      const resp = await admin.messaging().sendEachForMulticast(message);
+      console.log(`Dispatched ${reqVehicleKey} (<= ${maxKm} km) to ${resp.successCount} riders (${resp.failureCount} failed).`);
 
-    await cleanupInvalidTokens(resp, eligibleTokens, tokenToUidMap, { includeOnlineRiders: true });
-  } catch (err) {
-    console.error(`Dispatch error for Ride ${rideId}:`, err);
+      await cleanupInvalidTokens(resp, eligibleTokens, tokenToUidMap, { includeOnlineRiders: true });
+      return true;
+    } catch (err) {
+      console.error(`Dispatch error for Ride ${rideId} (wave ${maxKm} km):`, err);
+      return true;
+    }
+  };
+
+  for (const wave of EXPANDING_WAVES) {
+    if (wave.delayMs === 0) {
+      await sendWave(wave.maxKm);
+    } else {
+      setTimeout(() => {
+        sendWave(wave.maxKm);
+      }, wave.delayMs);
+    }
   }
 }
 

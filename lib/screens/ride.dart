@@ -334,8 +334,21 @@ class _ActiveRideScreenState extends State<ActiveRideScreen> {
                             fg: C.white,
                             onTap: () async {
                               if (_hasNavigatedAway) return;
+                              final messenger = ScaffoldMessenger.of(context);
+                              final cancelled = await _rideService.cancelRide(
+                                widget.rideId,
+                                allowInProgress: false,
+                              );
+                              if (!cancelled) {
+                                messenger.showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Driver has already started the ride. Cannot cancel now.'),
+                                    backgroundColor: Colors.orange,
+                                  ),
+                                );
+                                return;
+                              }
                               _hasNavigatedAway = true;
-                              await _rideService.cancelRide(widget.rideId);
                               if (context.mounted && Navigator.canPop(context)) {
                                 Navigator.popUntil(context, (r) => r.isFirst);
                               }

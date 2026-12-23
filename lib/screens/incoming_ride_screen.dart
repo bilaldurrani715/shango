@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
+import '../models/vehicle_catalog.dart';
 import '../services/auth_service.dart';
 import '../services/location_service.dart';
 import '../services/notification_service.dart';
@@ -30,9 +31,15 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
   final AuthService _authService = AuthService();
 
   StreamSubscription<RideModel?>? _rideSub;
+  StreamSubscription<RideOffer?>? _myOfferSub;
   RideModel? _ride;
   bool _loading = true;
   bool _isAccepting = false;
+  bool _offerSent = false;
+  bool _driverEditedFare = false;
+  bool _navigatedToActive = false;
+  int _driverOfferFare = 0;
+  final TextEditingController _offerCtrl = TextEditingController();
   String? _statusNotice;
   String? _resolvedPickup;
   String? _resolvedDrop;
@@ -51,6 +58,19 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
     )..repeat(reverse: true);
 
     _listenToRide();
+    final curUid = FirebaseAuth.instance.currentUser?.uid;
+    if (curUid != null) {
+      _myOfferSub = _rideService.streamMyOfferForRide(widget.rideId, curUid).listen((myOffer) {
+        if (!mounted) return;
+        if (myOffer != null && myOffer.status == 'declined') {
+          setState(() {
+            _statusNotice = 'Passenger declined your offer.';
+          });
+          _countdownTimer?.cancel();
+          NotificationService().cancelRideNotification(widget.rideId);
+        }
+      });
+    }
   }
 
   void _listenToRide() {
@@ -69,6 +89,13 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
       setState(() {
         _ride = ride;
         _loading = false;
+        if (ride.status == 'requested' && !_driverEditedFare && !_offerSent) {
+          final pFare = ride.estimatedFare.round();
+          if (_driverOfferFare != pFare) {
+            _driverOfferFare = pFare;
+            _offerCtrl.text = pFare.toString();
+          }
+        }
       });
 
       if (_resolvedPickup == null && LocationService.isPlaceholderOrRawCoords(ride.pickupAddress)) {
@@ -79,6 +106,23 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
       if (_resolvedDrop == null && LocationService.isPlaceholderOrRawCoords(ride.dropAddress)) {
         LocationService.getAddressFromCoordinates(ride.dropLocation).then((addr) {
           if (mounted) setState(() => _resolvedDrop = addr);
+        });
+      }
+
+      // Enforce strict vehicle category match (Bike / Rickshaw / Sazgar)
+      final curUid = FirebaseAuth.instance.currentUser?.uid;
+      if (curUid != null && ride.status == 'requested') {
+        _authService.getUserData(curUid).then((uData) {
+          if (!mounted || uData == null) return;
+          final driverVehicle = uData['vehicleType']?.toString();
+          if (!VehicleCatalog.matches(driverVehicle, ride.requestedVehicleType)) {
+            setState(() {
+              _statusNotice =
+                  'This request is for ${VehicleCatalog.displayNameFor(ride.requestedVehicleType)} only.';
+            });
+            _countdownTimer?.cancel();
+            NotificationService().cancelRideNotification(widget.rideId);
+          }
         });
       }
 
@@ -102,9 +146,25 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
 
       if (ride.status == 'accepted') {
         final curUid = FirebaseAuth.instance.currentUser?.uid;
-        if (ride.riderId != curUid) {
+        if (curUid != null && ride.riderId == curUid) {
+          if (!_navigatedToActive) {
+            _navigatedToActive = true;
+            _countdownTimer?.cancel();
+            NotificationService().cancelRideNotification(widget.rideId);
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                Navigator.pushReplacement(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => ActiveRideScreen(rideId: widget.rideId, rider: true),
+                  ),
+                );
+              }
+            });
+          }
+        } else {
           setState(() {
-            _statusNotice = 'This ride was already accepted by another driver.';
+            _statusNotice = 'Passenger selected another driver.';
           });
           _countdownTimer?.cancel();
           NotificationService().cancelRideNotification(widget.rideId);
@@ -144,10 +204,12 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
     _pulseController.dispose();
     _countdownTimer?.cancel();
     _rideSub?.cancel();
+    _myOfferSub?.cancel();
+    _offerCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _handleAccept() async {
+  Future<void> _handleSendOffer(int amount) async {
     if (_ride == null || _isAccepting) return;
     if (_ride!.status != 'requested') {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -169,6 +231,7 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
     final vehicleType = userData?['vehicleType'] ?? 'Bike';
     final vehicleModel = userData?['vehicleModel'] ?? 'Motorbike';
     final plateNumber = userData?['plateNumber'] ?? '';
+    final rating = (userData?['rating'] as num?)?.toDouble() ?? 5.0;
 
     // Determine current rider location
     LatLng currentLoc = widget.riderLocation ?? LocationService.defaultLocation;
@@ -177,7 +240,9 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
       currentLoc = LatLng(livePos.latitude, livePos.longitude);
     }
 
-    final accepted = await _rideService.acceptRide(
+    final distKm = LocationService.getDistanceBetween(currentLoc, _ride!.pickupLocation) / 1000.0;
+
+    final ok = await _rideService.submitDriverOffer(
       rideId: widget.rideId,
       riderId: user?.uid ?? 'rider_1',
       riderName: riderName,
@@ -186,51 +251,37 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
       vehicleModel: vehicleModel,
       plateNumber: plateNumber,
       riderLocation: currentLoc,
+      distanceToPickupKm: distKm,
+      offeredFare: amount.toDouble(),
+      passengerFare: _ride!.estimatedFare,
+      rating: rating,
     );
 
     if (!mounted) return;
-    setState(() => _isAccepting = false);
-
-    // Cancel notification banner/sound for this ride
     await NotificationService().cancelRideNotification(widget.rideId);
     if (!mounted) return;
 
-    if (accepted) {
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(
-          builder: (_) => ActiveRideScreen(rideId: widget.rideId, rider: true),
-        ),
-      );
+    if (ok) {
+      setState(() {
+        _isAccepting = false;
+        _driverOfferFare = amount;
+        _offerSent = true;
+      });
     } else {
       setState(() {
-        _statusNotice = 'This ride was already accepted by another driver!';
+        _isAccepting = false;
+        _statusNotice = 'This ride is no longer available.';
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Row(
-            children: [
-              Icon(Icons.info_outline, color: Colors.white, size: 20),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Another driver accepted this ride first!',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-          backgroundColor: Colors.red.shade800,
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 4),
-        ),
-      );
     }
   }
 
-  void _handleReject() {
+  Future<void> _handleReject() async {
+    final curUid = FirebaseAuth.instance.currentUser?.uid;
+    if (_offerSent && curUid != null) {
+      await _rideService.withdrawDriverOffer(widget.rideId, curUid);
+    }
     NotificationService().cancelRideNotification(widget.rideId);
-    if (Navigator.canPop(context)) {
+    if (mounted && Navigator.canPop(context)) {
       Navigator.pop(context);
     }
   }
@@ -618,70 +669,235 @@ class _IncomingRideRequestScreenState extends State<IncomingRideRequestScreen>
                     ),
                     const SizedBox(height: 24),
 
-                    // 5. Action Buttons (Accept / Reject)
+                    // 5. Bidding / Action Buttons
                     if (_statusNotice == null) ...[
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton(
-                              style: OutlinedButton.styleFrom(
-                                side: BorderSide(color: Colors.red.shade400, width: 1.5),
-                                padding: const EdgeInsets.symmetric(vertical: 16),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                              ),
-                              onPressed: _isAccepting ? null : _handleReject,
-                              child: Text(
-                                'REJECT',
-                                style: TextStyle(
-                                  color: Colors.red.shade400,
-                                  fontWeight: FontWeight.w900,
-                                  fontSize: 15,
-                                  letterSpacing: 1.0,
-                                ),
-                              ),
-                            ),
+                      if (_offerSent) ...[
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(18),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1C1C1E),
+                            borderRadius: BorderRadius.circular(18),
+                            border: Border.all(color: C.yellow, width: 1.5),
                           ),
-                          const SizedBox(width: 14),
-                          Expanded(
-                            flex: 2,
-                            child: ElevatedButton(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: const Color(0xFF25D366),
-                                foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(vertical: 16),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                elevation: 6,
+                          child: Column(
+                            children: [
+                              const SizedBox(
+                                width: 28,
+                                height: 28,
+                                child: CircularProgressIndicator(color: C.yellow, strokeWidth: 3),
                               ),
-                              onPressed: _isAccepting ? null : _handleAccept,
-                              child: _isAccepting
-                                  ? const SizedBox(
-                                      width: 22,
-                                      height: 22,
-                                      child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
-                                    )
-                                  : const Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        Icon(Icons.check_circle, size: 20, color: Colors.white),
-                                        SizedBox(width: 8),
-                                        Text(
-                                          'ACCEPT RIDE',
-                                          style: TextStyle(
-                                            fontWeight: FontWeight.w900,
-                                            fontSize: 16,
-                                            letterSpacing: 0.8,
+                              const SizedBox(height: 12),
+                              Text(
+                                'Offer Sent: PKR $_driverOfferFare',
+                                style: const TextStyle(
+                                  color: C.yellow,
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 18,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              const Text(
+                                'Waiting for passenger to accept you…',
+                                style: TextStyle(color: Colors.white70, fontSize: 13),
+                              ),
+                              const SizedBox(height: 16),
+                              SizedBox(
+                                width: double.infinity,
+                                child: OutlinedButton(
+                                  style: OutlinedButton.styleFrom(
+                                    side: BorderSide(color: Colors.red.shade400, width: 1.5),
+                                    padding: const EdgeInsets.symmetric(vertical: 14),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                  ),
+                                  onPressed: _handleReject,
+                                  child: Text(
+                                    'WITHDRAW OFFER',
+                                    style: TextStyle(
+                                      color: Colors.red.shade400,
+                                      fontWeight: FontWeight.w900,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ] else ...[
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1C1C1E),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'Send Your Fare (PKR)',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  for (final delta in [20, 50, 100]) ...[
+                                    InkWell(
+                                      onTap: () {
+                                        final next = (_driverOfferFare + delta).clamp(50, 50000);
+                                        setState(() {
+                                          _driverEditedFare = true;
+                                          _driverOfferFare = next;
+                                          _offerCtrl.text = next.toString();
+                                        });
+                                      },
+                                      borderRadius: BorderRadius.circular(10),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                        decoration: BoxDecoration(
+                                          color: Colors.white12,
+                                          borderRadius: BorderRadius.circular(10),
+                                        ),
+                                        child: Text(
+                                          '+$delta',
+                                          style: const TextStyle(
+                                            color: C.yellow,
+                                            fontWeight: FontWeight.w800,
+                                            fontSize: 12.5,
                                           ),
                                         ),
-                                      ],
+                                      ),
                                     ),
-                            ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _offerCtrl,
+                                      keyboardType: TextInputType.number,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.w900,
+                                        fontSize: 15,
+                                      ),
+                                      decoration: InputDecoration(
+                                        prefixText: 'PKR ',
+                                        prefixStyle: const TextStyle(
+                                          color: Colors.white54,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                        isDense: true,
+                                        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                                        filled: true,
+                                        fillColor: Colors.black54,
+                                        border: OutlineInputBorder(
+                                          borderRadius: BorderRadius.circular(10),
+                                          borderSide: BorderSide.none,
+                                        ),
+                                      ),
+                                      onChanged: (v) {
+                                        final p = int.tryParse(v.trim());
+                                        if (p != null && p >= 50) {
+                                          setState(() {
+                                            _driverEditedFare = true;
+                                            _driverOfferFare = p;
+                                          });
+                                        }
+                                      },
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  side: BorderSide(color: Colors.red.shade400, width: 1.5),
+                                  padding: const EdgeInsets.symmetric(vertical: 16),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                ),
+                                onPressed: _isAccepting ? null : _handleReject,
+                                child: Text(
+                                  'REJECT',
+                                  style: TextStyle(
+                                    color: Colors.red.shade400,
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 15,
+                                    letterSpacing: 1.0,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              flex: 2,
+                              child: ElevatedButton(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: _driverOfferFare == (ride?.estimatedFare.round() ?? 0)
+                                      ? const Color(0xFF25D366)
+                                      : C.yellow,
+                                  foregroundColor: _driverOfferFare == (ride?.estimatedFare.round() ?? 0)
+                                      ? Colors.white
+                                      : C.black,
+                                  padding: const EdgeInsets.symmetric(vertical: 16),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
+                                  elevation: 6,
+                                ),
+                                onPressed: _isAccepting
+                                    ? null
+                                    : () {
+                                        final amt = (int.tryParse(_offerCtrl.text.trim()) ?? _driverOfferFare)
+                                            .clamp(50, 50000);
+                                        _handleSendOffer(amt);
+                                      },
+                                child: _isAccepting
+                                    ? const SizedBox(
+                                        width: 22,
+                                        height: 22,
+                                        child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.5),
+                                      )
+                                    : Row(
+                                        mainAxisAlignment: MainAxisAlignment.center,
+                                        children: [
+                                          Icon(
+                                            Icons.check_circle,
+                                            size: 20,
+                                            color: _driverOfferFare == (ride?.estimatedFare.round() ?? 0)
+                                                ? Colors.white
+                                                : C.black,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            _driverOfferFare == (ride?.estimatedFare.round() ?? 0)
+                                                ? 'ACCEPT PKR $_driverOfferFare'
+                                                : 'SEND PKR $_driverOfferFare',
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w900,
+                                              fontSize: 15,
+                                              letterSpacing: 0.6,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ] else ...[
                       SizedBox(
                         width: double.infinity,

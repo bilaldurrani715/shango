@@ -12,7 +12,8 @@ const RIDE_TTL_SECONDS = 90;
 const VEHICLE_DISPLAY_NAMES = {
   Bike: 'Motorcycle',
   Auto: 'Rickshaw',
-  'Para Rickshaw': 'Para Rickshaw (Chingchi)',
+  'Para Rickshaw': 'Sazgar',
+  'Alto / Mehran': 'Alto / Mehran',
   Ambulance: 'Ambulance',
   Car: 'Car (City to City)',
   Truck: 'Truck',
@@ -23,8 +24,8 @@ const VEHICLE_DISPLAY_NAMES = {
 function normalizeVehicleType(raw) {
   const v = String(raw || '').trim().toLowerCase();
   if (!v) return 'Bike';
-  // Check Para Rickshaw / Chingchi BEFORE general Rickshaw
-  if (v.includes('para') || v.includes('chingchi') || v.includes('chanchi') || v.includes('qingqi')) {
+  // Check Sazgar / Para Rickshaw / Chingchi BEFORE general Rickshaw
+  if (v.includes('sazgar') || v.includes('para') || v.includes('chingchi') || v.includes('chanchi') || v.includes('qingqi')) {
     return 'Para Rickshaw';
   }
   if (v.includes('ambulance') || v.includes('medical') || v.includes('emergency')) {
@@ -41,6 +42,9 @@ function normalizeVehicleType(raw) {
   }
   if (v.includes('auto') || v.includes('rickshaw') || v.includes('rekshwa') || v.includes('cng')) {
     return 'Auto';
+  }
+  if (v.includes('alto') || v.includes('mehran') || v.includes('mini car')) {
+    return 'Alto / Mehran';
   }
   if (v.includes('car') || v.includes('taxi') || v.includes('sedan') || v.includes('cab') || v.includes('city to city')) {
     return 'Car';

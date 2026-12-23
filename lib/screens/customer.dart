@@ -606,7 +606,7 @@ class _CustomerHomeState extends State<CustomerHome> {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            '📍 Destination GPS Coordinates: ${dropLocation!.latitude.toStringAsFixed(5)}, ${dropLocation!.longitude.toStringAsFixed(5)}',
+                            '📍 Destination: ${(drop != null && !LocationService.isPlaceholderOrRawCoords(drop)) ? drop! : LocationService.nearestCityLabel(dropLocation!)}',
                             style: const TextStyle(fontSize: 11, color: Color(0xFF1E7E34), fontWeight: FontWeight.bold),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -810,9 +810,12 @@ class _CustomerHomeState extends State<CustomerHome> {
                     final nav = Navigator.of(context);
                     final messenger = ScaffoldMessenger.of(context);
 
-                    // 1. If not logged in, prompt user to Login/Signup before requesting
+                    // 1. If not logged in, close summary sheet first so it doesn't stay orphaned after signup/login
                     var user = FirebaseAuth.instance.currentUser;
                     if (user == null) {
+                      if (bottomSheetContext.mounted) {
+                        Navigator.pop(bottomSheetContext);
+                      }
                       final didLogin = await nav.push<bool>(
                         MaterialPageRoute(builder: (_) => const LoginScreen(asModal: true)),
                       );
@@ -841,6 +844,9 @@ class _CustomerHomeState extends State<CustomerHome> {
                       }
 
                       if (!AuthService.isProfileComplete(data)) {
+                        if (bottomSheetContext.mounted && Navigator.of(bottomSheetContext).canPop()) {
+                          Navigator.pop(bottomSheetContext);
+                        }
                         final didComplete = await nav.push<bool>(
                           MaterialPageRoute(
                             builder: (_) => CompleteProfileScreen(
@@ -857,7 +863,9 @@ class _CustomerHomeState extends State<CustomerHome> {
                     }
 
                     if (!context.mounted) return;
-                    Navigator.pop(bottomSheetContext);
+                    if (bottomSheetContext.mounted && Navigator.of(bottomSheetContext).canPop()) {
+                      Navigator.pop(bottomSheetContext);
+                    }
                     try {
                       final curUser = FirebaseAuth.instance.currentUser;
                       final authService = AuthService();

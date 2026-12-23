@@ -320,6 +320,10 @@ class RideService {
           // Ride was already accepted by another rider or cancelled
           return false;
         }
+        final reqVehicle = data?['requestedVehicleType']?.toString();
+        if (!VehicleCatalog.matches(vehicleType, reqVehicle)) {
+          return false;
+        }
 
         transaction.update(docRef, {
           'riderId': riderId,
@@ -369,6 +373,8 @@ class RideService {
       if (!rideSnap.exists) return false;
       final rideData = rideSnap.data() as Map<String, dynamic>?;
       if (rideData?['status'] != 'requested') return false;
+      final reqVehicle = rideData?['requestedVehicleType']?.toString();
+      if (!VehicleCatalog.matches(vehicleType, reqVehicle)) return false;
 
       await _ridesRef.doc(rideId).collection('offers').doc(riderId).set({
         'riderId': riderId,
@@ -507,12 +513,16 @@ class RideService {
     }
   }
 
-  /// 4.1 Start Trip / Passenger Onboard
+  /// 4.1 Start Trip / Passenger Onboard (deducts platform commission immediately on ride start)
   Future<void> startTrip(String rideId) async {
     await _ridesRef.doc(rideId).update({
       'status': 'in_progress',
       'startedAt': FieldValue.serverTimestamp(),
     });
+    await _deductRideCommissionIfNeeded(
+      docRef: _ridesRef.doc(rideId),
+      tripKind: 'local',
+    );
   }
 
   /// 5. Update rider's live coordinates in real-time
@@ -548,9 +558,13 @@ class RideService {
   }
 
   /// 7. Cancel a ride
-  Future<void> cancelRide(String rideId) async {
+  Future<bool> cancelRide(String rideId, {bool allowInProgress = true}) async {
     final doc = await _ridesRef.doc(rideId).get();
     final data = doc.data() as Map<String, dynamic>?;
+    final currentStatus = data?['status'] as String?;
+    if (!allowInProgress && (currentStatus == 'in_progress' || currentStatus == 'completed')) {
+      return false;
+    }
     final riderId = data?['riderId'] as String?;
 
     await _ridesRef.doc(rideId).update({
@@ -564,11 +578,8 @@ class RideService {
         'currentRideId': null,
         'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true)).catchError((_) {});
-      await _deductRideCommissionIfNeeded(
-        docRef: _ridesRef.doc(rideId),
-        tripKind: 'local',
-      );
     }
+    return true;
   }
 
   /// 8. Stream real ride history for a customer or rider from Firestore
@@ -1025,7 +1036,7 @@ class RideService {
   Future<void> updateIntercityBookingStatus(String bookingId, String status) async {
     final docRef = FirebaseFirestore.instance.collection('intercity_bookings').doc(bookingId);
     await docRef.update({'status': status});
-    if (status == 'completed') {
+    if (status == 'in_progress' || status == 'completed') {
       await _deductRideCommissionIfNeeded(
         docRef: docRef,
         tripKind: 'intercity',

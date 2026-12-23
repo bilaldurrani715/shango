@@ -30,9 +30,16 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
     _anim.forward();
 
     // Directly open app Home/Map as Guest without forcing login on startup
-    Future.delayed(const Duration(milliseconds: 1800), () {
+    // If launched from a notification tap, transition immediately so IncomingRideRequestScreen opens cleanly
+    final delayMs = NotificationService.hasPendingNavigation ? 250 : 1800;
+    Future.delayed(Duration(milliseconds: delayMs), () {
       if (mounted) {
         Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const HomeShell()));
+        if (NotificationService.hasPendingNavigation) {
+          Future.delayed(const Duration(milliseconds: 200), () {
+            NotificationService.consumePendingNavigation();
+          });
+        }
       }
     });
   }

@@ -539,34 +539,48 @@ class _AccountSwitchDialogState extends State<AccountSwitchDialog> {
                         ),
 
                         if (targetRole == 'rider')
-                          Container(
-                            margin: const EdgeInsets.only(top: 14),
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFF0FDF4),
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: const Color(0xFF86EFAC)),
-                            ),
-                            child: const Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
+                          StreamBuilder<Map<String, dynamic>>(
+                            stream: RideService().streamLocalPricing(),
+                            builder: (context, pricingSnap) {
+                              final commPercent = (pricingSnap.data?['commissionPercent'] as num?)?.toDouble() ?? 15.0;
+                              final retainPercent = (100.0 - commPercent).clamp(0.0, 100.0);
+                              final commStr = commPercent == commPercent.roundToDouble()
+                                  ? '${commPercent.toInt()}%'
+                                  : '${commPercent.toStringAsFixed(1)}%';
+                              final retainStr = retainPercent == retainPercent.roundToDouble()
+                                  ? '${retainPercent.toInt()}%'
+                                  : '${retainPercent.toStringAsFixed(1)}%';
+
+                              return Container(
+                                margin: const EdgeInsets.only(top: 14),
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFF0FDF4),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: const Color(0xFF86EFAC)),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Icon(Icons.monetization_on, color: Color(0xFF166534), size: 18),
-                                    SizedBox(width: 8),
+                                    Row(
+                                      children: [
+                                        const Icon(Icons.monetization_on, color: Color(0xFF166534), size: 18),
+                                        const SizedBox(width: 8),
+                                        Text(
+                                          'ShanGo Driver Commission: $commStr',
+                                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF166534)),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
                                     Text(
-                                      'ShanGo Driver Commission: 15%',
-                                      style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: Color(0xFF166534)),
+                                      '• You retain $retainStr of all trip fares.\n• Transparent pricing with no hidden daily deductions.',
+                                      style: const TextStyle(fontSize: 11, color: Color(0xFF14532D), height: 1.35),
                                     ),
                                   ],
                                 ),
-                                SizedBox(height: 4),
-                                Text(
-                                  '• You retain 85% of all trip fares.\n• Transparent pricing with no hidden daily deductions.',
-                                  style: TextStyle(fontSize: 11, color: Color(0xFF14532D), height: 1.35),
-                                ),
-                              ],
-                            ),
+                              );
+                            },
                           ),
                         const SizedBox(height: 20),
 

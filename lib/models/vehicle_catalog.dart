@@ -60,6 +60,16 @@ class VehicleCatalog {
       defaultPerKmRate: 30.0,
     ),
     VehicleOptionInfo(
+      key: 'Alto / Mehran',
+      displayName: 'Alto / Mehran',
+      shortName: 'Alto / Mehran',
+      subtitle: 'Mini car • Local ride',
+      imageAsset: 'assets/images/vehicles/alto_mehran.png',
+      fallbackIcon: Icons.directions_car,
+      defaultBaseFare: 150.0,
+      defaultPerKmRate: 40.0,
+    ),
+    VehicleOptionInfo(
       key: 'Ambulance',
       displayName: 'Ambulance',
       shortName: 'Ambulance',
@@ -113,8 +123,8 @@ class VehicleCatalog {
     ),
   ];
 
-  /// Local in-city ride vehicles (Motorcycle, Rickshaw, Para Rickshaw / Chingchi)
-  static const Set<String> _localKeys = {'Bike', 'Auto', 'Para Rickshaw'};
+  /// Local in-city ride vehicles (Motorcycle, Rickshaw, Sazgar, Alto / Mehran)
+  static const Set<String> _localKeys = {'Bike', 'Auto', 'Para Rickshaw', 'Alto / Mehran'};
 
   /// Vehicles that can be booked directly for in-city local rides
   static List<VehicleOptionInfo> get localVehicles =>
@@ -150,6 +160,9 @@ class VehicleCatalog {
     }
     if (v.contains('auto') || v.contains('rickshaw') || v.contains('rekshwa') || v.contains('cng')) {
       return 'Auto';
+    }
+    if (v.contains('alto') || v.contains('mehran') || v.contains('mini car')) {
+      return 'Alto / Mehran';
     }
     if (v.contains('car') || v.contains('taxi') || v.contains('sedan') || v.contains('cab') || v.contains('city to city')) {
       return 'Car';

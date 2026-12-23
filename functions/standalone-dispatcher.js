@@ -71,6 +71,7 @@ const VEHICLE_DISPLAY_NAMES = {
   Bike: 'Motorcycle',
   Auto: 'Rickshaw',
   'Para Rickshaw': 'Sazgar',
+  'Alto / Mehran': 'Alto / Mehran',
   Ambulance: 'Ambulance',
   Car: 'Car (City to City)',
   Truck: 'Truck',
@@ -99,6 +100,9 @@ function normalizeVehicleType(raw) {
   }
   if (v.includes('auto') || v.includes('rickshaw') || v.includes('rekshwa') || v.includes('cng')) {
     return 'Auto';
+  }
+  if (v.includes('alto') || v.includes('mehran') || v.includes('mini car')) {
+    return 'Alto / Mehran';
   }
   if (v.includes('car') || v.includes('taxi') || v.includes('sedan') || v.includes('cab') || v.includes('city to city')) {
     return 'Car';

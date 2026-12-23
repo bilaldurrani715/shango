@@ -37,9 +37,10 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   }
 
   if (type == 'NEW_RIDE_REQUEST' && rideId != null) {
-    final isRider = await NotificationService.isCurrentUserRider();
-    if (!isRider) {
-      debugPrint('FCM Background: Ignoring NEW_RIDE_REQUEST (current user is not a rider).');
+    final reqVehicle = (message.data['vehicle_type'] ?? message.data['requested_vehicle_type'])?.toString();
+    final isMatchingRider = await NotificationService.isCurrentUserMatchingRider(reqVehicle);
+    if (!isMatchingRider) {
+      debugPrint('FCM Background: Ignoring NEW_RIDE_REQUEST (vehicle mismatch or not a rider).');
       return;
     }
     final fare = message.data['estimated_fare'] ?? '300';
@@ -151,7 +152,16 @@ class NotificationService {
   /// background isolates do not silently drop ride requests when network wakes slowly.
   static Future<bool> isCurrentUserRider() async {
     try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
+      var uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) {
+        try {
+          final user = await FirebaseAuth.instance
+              .authStateChanges()
+              .firstWhere((u) => u != null)
+              .timeout(const Duration(milliseconds: 2500));
+          uid = user?.uid;
+        } catch (_) {}
+      }
       if (uid == null) return false;
       final docRef = FirebaseFirestore.instance.collection('users').doc(uid);
       DocumentSnapshot<Map<String, dynamic>> snap;
@@ -167,6 +177,62 @@ class NotificationService {
       return data?['role'] == 'rider' && data?['isSuspended'] != true;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// Check whether the currently authenticated user is an active driver whose vehicle matches [requestedVehicleType].
+  static Future<bool> isCurrentUserMatchingRider(String? requestedVehicleType) async {
+    try {
+      var uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) {
+        try {
+          final user = await FirebaseAuth.instance
+              .authStateChanges()
+              .firstWhere((u) => u != null)
+              .timeout(const Duration(milliseconds: 2500));
+          uid = user?.uid;
+        } catch (_) {}
+      }
+      if (uid == null) return false;
+      final docRef = FirebaseFirestore.instance.collection('users').doc(uid);
+      DocumentSnapshot<Map<String, dynamic>> snap;
+      try {
+        snap = await docRef
+            .get(const GetOptions(source: Source.serverAndCache))
+            .timeout(const Duration(milliseconds: 2500));
+      } catch (_) {
+        snap = await docRef.get(const GetOptions(source: Source.cache));
+      }
+      if (!snap.exists) return false;
+      final data = snap.data();
+      if (data?['role'] != 'rider' || data?['isSuspended'] == true) return false;
+      final driverVehicle = data?['vehicleType']?.toString();
+      return VehicleCatalog.matches(driverVehicle, requestedVehicleType);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static String? _pendingType;
+  static String? _pendingRef;
+  static String? _pendingRawPayload;
+
+  static bool get hasPendingNavigation =>
+      (_pendingRawPayload != null && _pendingRawPayload!.isNotEmpty) ||
+      (_pendingType != null && _pendingType!.isNotEmpty);
+
+  static Future<void> consumePendingNavigation() async {
+    final raw = _pendingRawPayload;
+    final t = _pendingType;
+    final r = _pendingRef;
+    _pendingRawPayload = null;
+    _pendingType = null;
+    _pendingRef = null;
+
+    if (raw != null && raw.isNotEmpty) {
+      handleNotificationPayload(raw);
+    } else if (t != null && t.isNotEmpty) {
+      await navigateByNotificationData(type: t, referenceId: r);
     }
   }
 
@@ -314,9 +380,10 @@ class NotificationService {
         final refId = message.data['referenceId'] ?? message.data['reference_id'] ?? message.data['booking_id'] ?? rideId;
 
         if (type == 'NEW_RIDE_REQUEST' && rideId != null) {
-          final isRider = await isCurrentUserRider();
-          if (!isRider) {
-            debugPrint('Ignoring foreground NEW_RIDE_REQUEST (current user is not a rider).');
+          final reqVehicle = (message.data['vehicle_type'] ?? message.data['requested_vehicle_type'])?.toString();
+          final isMatchingRider = await isCurrentUserMatchingRider(reqVehicle);
+          if (!isMatchingRider) {
+            debugPrint('Ignoring foreground NEW_RIDE_REQUEST (vehicle mismatch or not a rider).');
             return;
           }
           // Broadcast to active UI
@@ -385,28 +452,24 @@ class NotificationService {
         navigateByNotificationData(type: type, referenceId: refId);
       });
 
-      // 8. Handle notification tap when app was launched from terminated state via FCM
+      // 8. Queue notification tap when app was launched from terminated state via FCM
       final initialMessage = await _fcm.getInitialMessage();
       if (initialMessage != null) {
-        final type = initialMessage.data['type']?.toString();
-        final refId = (initialMessage.data['ride_request_id'] ??
+        _pendingType = initialMessage.data['type']?.toString();
+        _pendingRef = (initialMessage.data['ride_request_id'] ??
                 initialMessage.data['rideId'] ??
                 initialMessage.data['booking_id'] ??
                 initialMessage.data['reference_id'] ??
                 initialMessage.data['referenceId'])
             ?.toString();
-        Future.delayed(
-          const Duration(milliseconds: 700),
-          () => navigateByNotificationData(type: type, referenceId: refId),
-        );
       }
 
-      // 9. Handle notification tap when app was launched from terminated state via local notification
+      // 9. Queue notification tap when app was launched from terminated state via local notification
       final launchDetails = await _localNotifications.getNotificationAppLaunchDetails();
       if (launchDetails != null && launchDetails.didNotificationLaunchApp) {
         final payload = launchDetails.notificationResponse?.payload;
         if (payload != null && payload.isNotEmpty) {
-          Future.delayed(const Duration(milliseconds: 700), () => handleNotificationPayload(payload));
+          _pendingRawPayload = payload;
         }
       }
 

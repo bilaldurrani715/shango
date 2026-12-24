@@ -345,6 +345,10 @@ class RideService {
           'isOnTrip': true,
           'currentRideId': rideId,
         }, SetOptions(merge: true)).catchError((_) {});
+        await _deductRideCommissionIfNeeded(
+          docRef: docRef,
+          tripKind: 'local',
+        );
       }
       return success;
     } catch (e) {
@@ -493,6 +497,10 @@ class RideService {
           }
         }
         await batch.commit().catchError((_) {});
+        await _deductRideCommissionIfNeeded(
+          docRef: docRef,
+          tripKind: 'local',
+        );
       }
       return success;
     } catch (e) {
@@ -1036,7 +1044,7 @@ class RideService {
   Future<void> updateIntercityBookingStatus(String bookingId, String status) async {
     final docRef = FirebaseFirestore.instance.collection('intercity_bookings').doc(bookingId);
     await docRef.update({'status': status});
-    if (status == 'in_progress' || status == 'completed') {
+    if (status == 'assigned' || status == 'in_progress' || status == 'completed') {
       await _deductRideCommissionIfNeeded(
         docRef: docRef,
         tripKind: 'intercity',

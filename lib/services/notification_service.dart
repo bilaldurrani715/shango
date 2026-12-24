@@ -249,8 +249,22 @@ class NotificationService {
     final ref = (referenceId ?? '').trim();
 
     if (t == 'NEW_RIDE_REQUEST' || t == 'ride') {
-      if (ref.isNotEmpty && await isCurrentUserRider()) {
-        nav.push(MaterialPageRoute(builder: (_) => IncomingRideRequestScreen(rideId: ref)));
+      if (ref.isNotEmpty) {
+        // Ensure auth has a chance to hydrate, but do not drop the tap if Firestore cache/network is slow on wake;
+        // IncomingRideRequestScreen itself validates driver vehicle & ride status in real time.
+        var uid = FirebaseAuth.instance.currentUser?.uid;
+        if (uid == null) {
+          try {
+            final u = await FirebaseAuth.instance
+                .authStateChanges()
+                .firstWhere((x) => x != null)
+                .timeout(const Duration(milliseconds: 2500));
+            uid = u?.uid;
+          } catch (_) {}
+        }
+        if (uid != null) {
+          nav.push(MaterialPageRoute(builder: (_) => IncomingRideRequestScreen(rideId: ref)));
+        }
       }
       return;
     }

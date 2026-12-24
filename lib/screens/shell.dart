@@ -56,6 +56,11 @@ class _HomeShellState extends State<HomeShell> {
   void initState() {
     super.initState();
     _setupUserListeners();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (NotificationService.hasPendingNavigation) {
+        NotificationService.consumePendingNavigation();
+      }
+    });
   }
 
   void _setupUserListeners() {

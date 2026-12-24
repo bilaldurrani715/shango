@@ -287,7 +287,7 @@ async function dispatchRideRequest(rideId, rideData) {
         if (uData.role !== 'rider' || uData.isSuspended === true || uData.isApproved === false) continue;
         if ((Number(uData.walletBalance) || 0) <= 0) continue;
 
-        const driverVehicle = data.vehicleType || uData.vehicleType || 'Bike';
+        const driverVehicle = uData.vehicleType || data.vehicleType || 'Bike';
         if (!vehiclesMatch(driverVehicle, reqVehicleKey)) continue;
 
         const token = data.fcmToken || uData.fcmToken;

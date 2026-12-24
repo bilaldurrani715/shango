@@ -225,7 +225,7 @@ exports.onRideCreated = functions.firestore
           continue;
         }
 
-        const driverVehicle = data.vehicleType || userData.vehicleType || 'Bike';
+        const driverVehicle = userData.vehicleType || data.vehicleType || 'Bike';
         if (!vehiclesMatch(driverVehicle, reqVehicleKey)) {
           continue;
         }

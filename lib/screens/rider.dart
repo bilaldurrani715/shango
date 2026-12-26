@@ -119,9 +119,12 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
         if (!VehicleCatalog.matches(_driverVehicleType, reqVehicle)) {
           return;
         }
-        if (!_isSheetShowing && !_dismissedRideIds.contains(rideId)) {
+        if (!_isSheetShowing &&
+            !_dismissedRideIds.contains(rideId) &&
+            NotificationService.activeIncomingRideScreenId != rideId) {
           _isSheetShowing = true;
           _currentPromptedRideId = rideId;
+          NotificationService.activeIncomingRideScreenId = rideId;
           Navigator.push(
             context,
             MaterialPageRoute(
@@ -131,6 +134,9 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
               ),
             ),
           ).whenComplete(() {
+            if (NotificationService.activeIncomingRideScreenId == rideId) {
+              NotificationService.activeIncomingRideScreenId = null;
+            }
             _isSheetShowing = false;
             _currentPromptedRideId = null;
           });
@@ -625,7 +631,7 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
     final ctx = _requestSheetContext;
     if (ctx != null && ctx.mounted) {
       try {
-        if (Navigator.of(ctx).canPop()) {
+        if (ModalRoute.of(ctx)?.isCurrent == true && Navigator.of(ctx).canPop()) {
           Navigator.of(ctx).pop();
         }
       } catch (e) {
@@ -660,7 +666,12 @@ class _RiderHomeState extends State<RiderHome> with WidgetsBindingObserver {
   }
 
   void _showRequest(RideModel ride) {
-    if (_isSheetShowing || _isOnActiveRide || !mounted) return;
+    if (_isSheetShowing ||
+        _isOnActiveRide ||
+        !mounted ||
+        NotificationService.activeIncomingRideScreenId == ride.id) {
+      return;
+    }
 
     // Check age of ride request - allow up to 85s (within 90s expanding 5km search)
     final ageSeconds = DateTime.now().difference(ride.createdAt).inSeconds;

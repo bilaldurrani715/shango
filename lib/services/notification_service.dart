@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import '../models/vehicle_catalog.dart';
 import '../screens/admin_panel.dart';
@@ -91,19 +92,20 @@ class NotificationService {
   final FirebaseMessaging _fcm = FirebaseMessaging.instance;
   final FlutterLocalNotificationsPlugin _localNotifications = FlutterLocalNotificationsPlugin();
 
-  /// Standard app alert channel
+  /// Standard app alert channel (v3 ensures fresh sound settings on existing installs)
   static const AndroidNotificationChannel _channel = AndroidNotificationChannel(
-    'shango_high_importance_channel',
+    'shango_alerts_v3',
     'ShanGo Ride & Trip Alerts',
     description: 'High priority push alerts for bookings, assignments, and account status.',
     importance: Importance.max,
     playSound: true,
     enableVibration: true,
+    audioAttributesUsage: AudioAttributesUsage.notification,
   );
 
-  /// Dedicated high-priority ride requests notification channel with custom sound & strong vibration
+  /// Dedicated high-priority ride requests notification channel with custom sound & strong vibration (v3)
   static final AndroidNotificationChannel rideRequestChannel = AndroidNotificationChannel(
-    'shango_ride_requests_v2',
+    'shango_ride_requests_v3',
     'Shango Ride Requests',
     description: 'Urgent incoming passenger ride requests with high priority alert sound and vibration.',
     importance: Importance.max,
@@ -236,22 +238,72 @@ class NotificationService {
     }
   }
 
+  static String? activeIncomingRideScreenId;
+  static String? _lastNavKey;
+  static DateTime? _lastNavAt;
+  static const MethodChannel _nativeIntentChannel =
+      MethodChannel('com.jabirulabs.shango/notification_intent');
+
+  static void _handleNativeIntentMap(Map<dynamic, dynamic>? rawMap, {required bool queueIfCold}) {
+    if (rawMap == null || rawMap.isEmpty) return;
+    final payload = rawMap['payload']?.toString();
+    if (payload != null && payload.trim().isNotEmpty) {
+      if (queueIfCold && navigatorKey?.currentState == null) {
+        _pendingRawPayload = payload.trim();
+      } else {
+        handleNotificationPayload(payload.trim());
+      }
+      return;
+    }
+    final type = rawMap['type']?.toString();
+    final refId = (rawMap['ride_request_id'] ??
+            rawMap['rideId'] ??
+            rawMap['booking_id'] ??
+            rawMap['reference_id'] ??
+            rawMap['referenceId'])
+        ?.toString();
+    if ((type != null && type.isNotEmpty) || (refId != null && refId.isNotEmpty)) {
+      final resolvedType = (type != null && type.isNotEmpty)
+          ? type
+          : ((rawMap['ride_request_id'] != null || rawMap['rideId'] != null) ? 'NEW_RIDE_REQUEST' : 'general');
+      if (queueIfCold && navigatorKey?.currentState == null) {
+        _pendingType = resolvedType;
+        _pendingRef = refId;
+      } else {
+        navigateByNotificationData(type: resolvedType, referenceId: refId);
+      }
+    }
+  }
+
   /// Route user to the appropriate screen based on notification type & referenceId
   static Future<void> navigateByNotificationData({String? type, String? referenceId}) async {
+    final t = (type ?? '').trim();
+    final ref = (referenceId ?? '').trim();
+    final dedupKey = '$t:$ref';
+    final now = DateTime.now();
+    if (_lastNavKey == dedupKey &&
+        _lastNavAt != null &&
+        now.difference(_lastNavAt!).inMilliseconds < 2500) {
+      return;
+    }
+    _lastNavKey = dedupKey;
+    _lastNavAt = now;
+
     var nav = navigatorKey?.currentState;
-    for (int i = 0; i < 6 && nav == null; i++) {
+    for (int i = 0; i < 8 && nav == null; i++) {
       await Future.delayed(const Duration(milliseconds: 350));
       nav = navigatorKey?.currentState;
     }
-    if (nav == null) return;
-
-    final t = (type ?? '').trim();
-    final ref = (referenceId ?? '').trim();
+    if (nav == null) {
+      // Queue for HomeShell postFrameCallback if Navigator wasn't mounted yet
+      _pendingType = t;
+      _pendingRef = ref;
+      return;
+    }
 
     if (t == 'NEW_RIDE_REQUEST' || t == 'ride') {
       if (ref.isNotEmpty) {
-        // Ensure auth has a chance to hydrate, but do not drop the tap if Firestore cache/network is slow on wake;
-        // IncomingRideRequestScreen itself validates driver vehicle & ride status in real time.
+        if (activeIncomingRideScreenId == ref) return;
         var uid = FirebaseAuth.instance.currentUser?.uid;
         if (uid == null) {
           try {
@@ -262,8 +314,15 @@ class NotificationService {
             uid = u?.uid;
           } catch (_) {}
         }
-        if (uid != null) {
-          nav.push(MaterialPageRoute(builder: (_) => IncomingRideRequestScreen(rideId: ref)));
+        if (uid != null && activeIncomingRideScreenId != ref) {
+          activeIncomingRideScreenId = ref;
+          nav
+              .push(MaterialPageRoute(builder: (_) => IncomingRideRequestScreen(rideId: ref)))
+              .whenComplete(() {
+            if (activeIncomingRideScreenId == ref) {
+              activeIncomingRideScreenId = null;
+            }
+          });
         }
       }
       return;
@@ -380,12 +439,25 @@ class NotificationService {
       if (androidPlugin != null) {
         try {
           await androidPlugin.deleteNotificationChannel('shango_ride_requests');
+          await androidPlugin.deleteNotificationChannel('shango_ride_requests_v2');
+          await androidPlugin.deleteNotificationChannel('shango_high_importance_channel');
         } catch (_) {}
         await androidPlugin.createNotificationChannel(_channel);
         await androidPlugin.createNotificationChannel(rideRequestChannel);
         await androidPlugin.requestNotificationsPermission();
         await androidPlugin.requestFullScreenIntentPermission();
       }
+
+      // Listen for native Android MainActivity onNewIntent / launch notification taps
+      _nativeIntentChannel.setMethodCallHandler((call) async {
+        if (call.method == 'onNotificationIntent' && call.arguments is Map) {
+          _handleNativeIntentMap(call.arguments as Map, queueIfCold: false);
+        }
+      });
+      try {
+        final initialNative = await _nativeIntentChannel.invokeMethod<Map>('consumeInitialIntent');
+        _handleNativeIntentMap(initialNative, queueIfCold: true);
+      } catch (_) {}
 
       // 4. Foreground FCM message listener
       FirebaseMessaging.onMessage.listen((RemoteMessage message) async {

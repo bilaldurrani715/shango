@@ -409,7 +409,6 @@ async function dispatchNotificationDocument(notifId, data) {
       referenceId: String(data.referenceId || ''),
       notification_id: String(notifId),
       recipient_role: String(data.recipientRole || ''),
-      clickAction: 'FLUTTER_NOTIFICATION_CLICK',
     };
 
     const message = {
@@ -418,14 +417,15 @@ async function dispatchNotificationDocument(notifId, data) {
       android: {
         priority: 'high',
         notification: {
-          channelId: 'shango_high_importance_channel',
+          channelId: 'shango_alerts_v3',
           sound: 'default',
+          defaultSound: true,
+          defaultVibrateTimings: true,
           tag: `notif_${data.type || 'general'}_${data.referenceId || notifId}`,
           title,
           body,
           icon: 'ic_launcher',
           color: '#F4C20D',
-          clickAction: 'FLUTTER_NOTIFICATION_CLICK',
         },
         data: payloadData,
       },
